@@ -45,6 +45,7 @@ with one *slight* but **important** difference:
 - Fixed multiple typos in the documentation (by <gh-user:jeertmans>, in <gh-pr:564>).
 - Suppressed native `Warp CUDA error 100` stderr output in notebook execution outputs when no CUDA device is present (by <gh-user:jeertmans>, in <gh-pr:564>).
 - Fixed VisPy canvas widget displaying a blank/gray window in static Sphinx documentation by automatically rendering an offline snapshot into the HTML mime bundle (by <gh-user:jeertmans>, in <gh-pr:564>).
+- Fixed {class}`AbstractPathTracer<differt.geometry.AbstractPathTracer>` validation for {attr}`InteractionType.TRANSMISSION<differt.em.InteractionType.TRANSMISSION>` bounces to require consecutive path vertices to lie on opposite sides of the transmissive surface, preventing spurious paths that overshoot to a surface and reverse direction (by <gh-user:jeertmans>, in <gh-pr:570>).
 
 (changelog-v0.12.0)=
 ## [0.12.0](https://github.com/jeertmans/DiffeRT/compare/v0.11.0...v0.12.0)

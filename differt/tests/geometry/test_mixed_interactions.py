@@ -334,3 +334,158 @@ def test_mixed_interactions_batched_tx_rx(wedge_and_wall_mesh: Mesh) -> None:
 
     assert traced.vertices.shape == (2, 3, 1, 4, 3)
     assert traced.mask.shape == (2, 3, 1)
+
+
+def test_transmission_same_side_is_invalid() -> None:
+    # Regression test for https://github.com/jeertmans/DiffeRT/issues/569:
+    # TX and RX lie on the same side of a tilted wall, so the infinite line
+    # through TX and RX intersects the wall triangle beyond RX. That spurious
+    # bounce-back transmission must be marked invalid (both hard and smoothed).
+    wall = Mesh(
+        vertices=jnp.array([
+            [-10.0, -5.0, -2.0],
+            [10.0, 15.0, -2.0],
+            [10.0, 15.0, 4.0],
+            [-10.0, -5.0, 4.0],
+        ]),
+        triangles=jnp.array([[0, 1, 2], [0, 2, 3]]),
+        assume_quads=False,
+    )
+    # Plane equation is y - x = 5. Both TX (1, -2, 0.5) and RX (1, 2, 0.5)
+    # satisfy y - x < 5 (same side), while the extended line x = 1 hits the
+    # wall at (1, 6, 0.5), strictly inside triangle 0.
+    tx = jnp.array([[1.0, -2.0, 0.5]])
+    rx_same_side = jnp.array([[1.0, 2.0, 0.5]])
+    rx_opposite_side = jnp.array([[1.0, 8.0, 0.5]])
+
+    candidates = jnp.array([[0], [1]])
+    interactions = jnp.array([
+        [InteractionType.TRANSMISSION],
+        [InteractionType.TRANSMISSION],
+    ])
+
+    traced_same = _trace(
+        wall,
+        tx,
+        rx_same_side,
+        candidates,
+        interactions,
+        use_fermat=False,
+        needs_splice=True,
+    )
+    assert not jnp.any(traced_same.mask)
+
+    traced_opposite = _trace(
+        wall,
+        tx,
+        rx_opposite_side,
+        candidates,
+        interactions,
+        use_fermat=False,
+        needs_splice=True,
+    )
+    assert traced_opposite.mask.sum().item() == 1
+
+    # Smoothed mode must also suppress the same-side transmission (well below
+    # confidence_threshold=0.5) while keeping the opposite-side transmission
+    # above it.
+    traced_same_smooth = _trace_path_candidates(
+        wall,
+        tx,
+        rx_same_side,
+        candidates,
+        interactions,
+        epsilon=None,
+        hit_tol=None,
+        min_len=None,
+        smoothing_factor=1e2,
+        confidence_threshold=0.5,
+        batch_size=512,
+        use_fermat=False,
+        needs_splice=True,
+    )
+    assert jnp.all(traced_same_smooth.mask < 1e-2)
+
+    traced_opposite_smooth = _trace_path_candidates(
+        wall,
+        tx,
+        rx_opposite_side,
+        candidates,
+        interactions,
+        epsilon=None,
+        hit_tol=None,
+        min_len=None,
+        smoothing_factor=1e2,
+        confidence_threshold=0.5,
+        batch_size=512,
+        use_fermat=False,
+        needs_splice=True,
+    )
+    assert traced_opposite_smooth.mask.max().item() > 0.5
+
+
+def test_consecutive_transmissions_ordering() -> None:
+    # Two parallel walls at x = 2 (triangle 0) and x = 4 (triangle 1).
+    walls = Mesh(
+        vertices=jnp.array([
+            [2.0, -2.0, -2.0],
+            [2.0, 2.0, -2.0],
+            [2.0, 0.0, 2.0],
+            [4.0, -2.0, -2.0],
+            [4.0, 2.0, -2.0],
+            [4.0, 0.0, 2.0],
+        ]),
+        triangles=jnp.array([[0, 1, 2], [3, 4, 5]]),
+        assume_quads=False,
+    )
+    candidates = jnp.array([[0, 1], [1, 0]])
+    interactions = jnp.array([
+        [InteractionType.TRANSMISSION, InteractionType.TRANSMISSION],
+        [InteractionType.TRANSMISSION, InteractionType.TRANSMISSION],
+    ])
+
+    # TX at x = 0, RX at x = 6: only [0, 1] traverses the walls in order.
+    traced_between = _trace(
+        walls,
+        jnp.array([[0.0, 0.0, 0.0]]),
+        jnp.array([[6.0, 0.0, 0.0]]),
+        candidates,
+        interactions,
+        use_fermat=False,
+        needs_splice=True,
+    )
+    chex.assert_trees_all_equal(traced_between.mask[0, 0], jnp.array([True, False]))
+
+    # TX at x = 0, RX at x = 1: both walls lie beyond RX, so neither is valid.
+    traced_beyond = _trace(
+        walls,
+        jnp.array([[0.0, 0.0, 0.0]]),
+        jnp.array([[1.0, 0.0, 0.0]]),
+        candidates,
+        interactions,
+        use_fermat=False,
+        needs_splice=True,
+    )
+    chex.assert_trees_all_equal(traced_beyond.mask[0, 0], jnp.array([False, False]))
+
+
+def test_diffraction_then_transmission_same_side_is_invalid(
+    wedge_and_wall_mesh: Mesh,
+) -> None:
+    # Both the diffraction point on x = 1 and RX at x = 2 lie on the x < 3
+    # side of the wall, while the extended ray from the diffraction point
+    # through RX still intersects the wall triangle at x = 3.
+    tx = jnp.array([[0.5, 0.5, 1.0]])
+    rx = jnp.array([[2.0, 0.5, -0.5]])
+
+    traced = _trace(
+        wedge_and_wall_mesh,
+        tx,
+        rx,
+        jnp.array([[2, 2]]),
+        jnp.array([[InteractionType.DIFFRACTION, InteractionType.TRANSMISSION]]),
+        use_fermat=True,
+        needs_splice=True,
+    )
+
+    assert traced.mask.item() is False

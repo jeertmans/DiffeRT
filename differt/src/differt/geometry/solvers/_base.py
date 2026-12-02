@@ -951,35 +951,36 @@ def _trace_path_candidates(
             on_edge_segment = (on_edge_segment | ~active_for_edge_check).all(axis=-1)
             inside_triangles = inside_triangles & on_edge_segment
 
-    # 3.2 - Check if consecutive path vertices are on the same side of mirrors
-    # (does not apply to DIFFRACTION, which is not a mirror reflection, nor
-    # to TRANSMISSION, which passes through by design).
+    # 3.2 - Check if consecutive path vertices are on the expected side of
+    # surfaces: same side for REFLECTION/SCATTERING, opposite sides for
+    # TRANSMISSION (does not apply to DIFFRACTION, which is not a surface
+    # interaction).
 
     # [num_path_candidates order]
-    active_for_mirror_check = active & ~is_diffraction & ~is_transmission
+    active_for_surface_check = active & ~is_diffraction
 
     # [num_tx_vertices num_rx_vertices num_path_candidates]
     if smoothing_factor is not None:
-        valid_reflections = consecutive_vertices_are_on_same_side_of_mirror(
+        valid_sides = consecutive_vertices_are_on_same_side_of_mirror(
             full_paths,
             mirror_vertices,
             mirror_normals,
             smoothing_factor=smoothing_factor,
         )
-        valid_reflections = jnp.where(
-            active_for_mirror_check, valid_reflections, 1.0
-        ).min(
+        valid_sides = jnp.where(is_transmission, 1.0 - valid_sides, valid_sides)
+        valid_sides = jnp.where(active_for_surface_check, valid_sides, 1.0).min(
             axis=-1, initial=1.0
-        )  # Reduce on 'order', ignoring placeholder/diffraction/transmission interactions
+        )  # Reduce on 'order', ignoring placeholder/diffraction interactions
     else:
-        valid_reflections = consecutive_vertices_are_on_same_side_of_mirror(
+        valid_sides = consecutive_vertices_are_on_same_side_of_mirror(
             full_paths,
             mirror_vertices,
             mirror_normals,
         )
-        valid_reflections = (valid_reflections | ~active_for_mirror_check).all(
+        valid_sides = jnp.where(is_transmission, ~valid_sides, valid_sides)
+        valid_sides = (valid_sides | ~active_for_surface_check).all(
             axis=-1
-        )  # Reduce on 'order', ignoring placeholder/diffraction/transmission interactions
+        )  # Reduce on 'order', ignoring placeholder/diffraction interactions
 
     # 3.3 - Identify paths that are blocked by other objects
 
@@ -1033,7 +1034,7 @@ def _trace_path_candidates(
         mask = jnp.stack(
             (
                 inside_triangles,
-                valid_reflections,
+                valid_sides,
                 1.0 - blocked,
                 1.0 - too_small,
                 is_finite.astype(inside_triangles.dtype),
@@ -1043,7 +1044,7 @@ def _trace_path_candidates(
         if active_rays is not None:
             mask *= active_rays
     else:
-        mask = inside_triangles & valid_reflections & ~blocked & ~too_small & is_finite
+        mask = inside_triangles & valid_sides & ~blocked & ~too_small & is_finite
         if active_rays is not None:
             mask &= active_rays
 
