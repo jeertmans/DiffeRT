@@ -112,6 +112,7 @@ jobs:
         sudo apt-get update
         sudo apt-get install freeglut3-dev xvfb
         sudo apt-get install x11-utils
+        sudo apt-get install libegl1 libgl1 libxkbcommon0 libdbus-1-3
         nohup Xvfb $DISPLAY -screen 0 1400x900x24 -dpi 96 +extension RANDR +render &
 
     - name: Install Mesa (OpenGL on Windows)
