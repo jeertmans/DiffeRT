@@ -456,6 +456,20 @@ def test_consecutive_transmissions_ordering() -> None:
     )
     chex.assert_trees_all_equal(traced_between.mask[0, 0], jnp.array([True, False]))
 
+    # TX at x = 0, RX at x = 3: RX lies between the two walls, so bounce 0 is
+    # valid for [0, 1] while bounce 1 overshoots beyond RX (and [1, 0] is out
+    # of order).
+    traced_middle = _trace(
+        walls,
+        jnp.array([[0.0, 0.0, 0.0]]),
+        jnp.array([[3.0, 0.0, 0.0]]),
+        candidates,
+        interactions,
+        use_fermat=False,
+        needs_splice=True,
+    )
+    chex.assert_trees_all_equal(traced_middle.mask[0, 0], jnp.array([False, False]))
+
     # TX at x = 0, RX at x = 1: both walls lie beyond RX, so neither is valid.
     traced_beyond = _trace(
         walls,
@@ -467,6 +481,26 @@ def test_consecutive_transmissions_ordering() -> None:
         needs_splice=True,
     )
     chex.assert_trees_all_equal(traced_beyond.mask[0, 0], jnp.array([False, False]))
+
+    # Padded (lower-order) candidates: trailing '-1' placeholders collapse to
+    # RX, so the preceding transmission bounce must still check against RX.
+    # With TX at x = 0 and RX at x = 3, wall 0 (x = 2) lies between them
+    # (valid) while wall 1 (x = 4) lies beyond RX (invalid).
+    padded_candidates = jnp.array([[0, -1], [1, -1]])
+    padded_interactions = jnp.array([
+        [InteractionType.TRANSMISSION, InteractionType.NONE],
+        [InteractionType.TRANSMISSION, InteractionType.NONE],
+    ])
+    traced_padded = _trace(
+        walls,
+        jnp.array([[0.0, 0.0, 0.0]]),
+        jnp.array([[3.0, 0.0, 0.0]]),
+        padded_candidates,
+        padded_interactions,
+        use_fermat=False,
+        needs_splice=True,
+    )
+    chex.assert_trees_all_equal(traced_padded.mask[0, 0], jnp.array([True, False]))
 
 
 def test_diffraction_then_transmission_same_side_is_invalid(
