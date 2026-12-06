@@ -105,7 +105,7 @@ or:
   author  = {Eertmans, Jérome},
   url     = {https://github.com/jeertmans/DiffeRT},
   license = {MIT},
-  version = {v0.12.0}
+  version = {v0.12.1}
 }
 ```
 <!-- rumdl-enable -->

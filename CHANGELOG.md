@@ -22,20 +22,23 @@ with one *slight* but **important** difference:
 <!-- start changelog -->
 
 (changelog-unreleased)=
-## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...HEAD)
+## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
-(changelog-unreleased-changed)=
+(changelog-v0.12.1)=
+## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
+
+(changelog-v0.12.1-changed)=
 ### Changed
 
 - Updated `sionna-rt` to official `v2.2.0` release on PyPI, removing the development Git dependency override (by <gh-user:jeertmans>, in <gh-pr:564>).
 
-(changelog-unreleased-chore)=
+(changelog-v0.12.1-chore)=
 ### Chore
 
 - Added Markdown & RestructuredText linters to pre-commit hooks (by <gh-user:jeertmans>, in <gh-pr:564>).
 - Pinned `toml-sort==0.25.0` in pre-commit hooks to avoid formatting discrepancies across environments (by <gh-user:jeertmans>, in <gh-pr:564>).
 
-(changelog-unreleased-fixed)=
+(changelog-v0.12.1-fixed)=
 ### Fixed
 
 - Fixed {attr}`Mesh.num_active_quads<differt.geometry.Mesh.num_active_quads>` to check that both triangles comprising each quad are active, rather than checking only the first triangle (by <gh-user:jeertmans>, in <gh-pr:564>).
