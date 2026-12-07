@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-fixed)=
+### Fixed
+
+- Fixed {func}`fermat_path_on_linear_objects<differt.geometry.fermat_path_on_linear_objects>` to remap {attr}`InteractionType.SCATTERING<differt.em.InteractionType.SCATTERING>` to {attr}`InteractionType.REFLECTION<differt.em.InteractionType.REFLECTION>` before calling `fpt_jax.trace_rays` (by <gh-user:jeertmans>, in <gh-pr:586>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 

@@ -247,6 +247,11 @@ def fermat_path_on_linear_objects(
             "identically to 'InteractionType.REFLECTION', as both bounce off the same "
             "planar object) describe a linear object that this solver can handle.",
         )
+        interaction_types = jnp.where(
+            interaction_types == InteractionType.SCATTERING,
+            InteractionType.REFLECTION,
+            interaction_types,
+        )
 
     # Needed until https://github.com/jax-ml/jax/issues/34697 is resolved
     @no_type_check
