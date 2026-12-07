@@ -46,14 +46,14 @@ hooks = [
   { id = "ty", priority = 301 },
 ]
 repo = "https://github.com/astral-sh/ty-pre-commit"
-rev = "v0.0.114"
+rev = "v1.2.0"
 
 [[repos]]
 hooks = [
   { id = "uv-lock", priority = 100 },
 ]
 repo = "https://github.com/astral-sh/uv-pre-commit"
-rev = "0.13.10"
+rev = "0.13.13"
 
 [[repos]]
 hooks = [
@@ -97,4 +97,4 @@ hooks = [
   { id = "rumdl", priority = 300 },
 ]
 repo = "https://github.com/rvben/rumdl-pre-commit"
-rev = "v0.3.10"
+rev = "v0.3.11"
