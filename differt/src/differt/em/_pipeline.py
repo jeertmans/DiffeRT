@@ -17,6 +17,12 @@ from ._wavefront import WavefrontState
 _WavefrontRadii = (
     Float[ArrayLike, "*#batch"]
     | tuple[Float[ArrayLike, "*#batch"], Float[ArrayLike, "*#batch"]]
+    | tuple[
+        Float[ArrayLike, "*#batch"],
+        Float[ArrayLike, "*#batch 3"],
+        Float[ArrayLike, "*#batch"],
+        Float[ArrayLike, "*#batch 3"],
+    ]
     | WavefrontState
     | None
 )
@@ -167,15 +173,28 @@ def compute_received_power(
     Returns:
         The received power in dBW.
     """
+
+    def _abs_sq(x: Complex[Array, "..."]) -> Float[Array, "..."]:
+        """Compute |x|^2 without sqrt for NaN-free reverse-mode gradients at 0.
+
+        Returns:
+            Squared magnitude of ``x``.
+        """
+        xr = jnp.real(x)
+        xi = jnp.imag(x)
+        return xr * xr + xi * xi
+
     if axis is not None:
         if coherent:
             summed_fields = jnp.sum(fields, axis=axis)
-            power = jnp.abs(summed_fields) ** 2 / z_0
+            power = _abs_sq(summed_fields) / z_0
         else:
-            power = jnp.sum(jnp.abs(fields) ** 2 / z_0, axis=axis)
+            power = jnp.sum(_abs_sq(fields) / z_0, axis=axis)
     else:
-        power = jnp.abs(fields) ** 2 / z_0
-    return 10.0 * jnp.log10(power)
+        power = _abs_sq(fields) / z_0
+    is_pos = power > 0.0
+    safe_power = jnp.where(is_pos, power, jnp.ones_like(power))
+    return jnp.where(is_pos, 10.0 * jnp.log10(safe_power), -jnp.inf)
 
 
 def compute_cir(

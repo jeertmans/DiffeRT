@@ -6,7 +6,7 @@ from typing import Any, ClassVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, ArrayLike, Complex, Float, Inexact, Int
+from jaxtyping import Array, ArrayLike, Bool, Complex, Float, Inexact, Int
 
 from differt.geometry._mesh import Mesh
 from differt.geometry._paths import TracedPaths
@@ -23,6 +23,24 @@ from ._wavefront import _ASTIGMATIC_TUPLE_LEN, WavefrontState, propagate_wavefro
 
 _SIN_BETA_ZERO_TOL = 1e-24
 _JONES_VECTOR_DIM = 2
+
+
+def _diag_sandwich(
+    out_rot: Float[Array, "*#batch 2 2"],
+    d0: Complex[Array, " *#batch"],
+    d1: Complex[Array, " *#batch"],
+    in_rot: Float[Array, "*#batch 2 2"],
+) -> Complex[Array, "*batch 2 2"]:
+    """Compute ``out_rot @ diag(d0, d1) @ in_rot`` without real-complex promotion warnings.
+
+    Returns:
+        The complex 2x2 matrix product ``out_rot @ diag(d0, d1) @ in_rot``.
+    """
+    d_re = jnp.stack((jnp.real(d0), jnp.real(d1)), axis=-1)[..., None]
+    d_im = jnp.stack((jnp.imag(d0), jnp.imag(d1)), axis=-1)[..., None]
+    re = jnp.matmul(out_rot, d_re * in_rot)
+    im = jnp.matmul(out_rot, d_im * in_rot)
+    return jax.lax.complex(re, im)
 
 
 def _angle_on_0_2pi(
@@ -113,28 +131,33 @@ def _material_arrays(
     mesh: Mesh,
     radio_materials: Mapping[str, Material],
     frequency: Float[ArrayLike, "*#batch"],
-) -> tuple[Complex[Array, "*batch num_materials"], Float[Array, " num_materials"]]:
-    """Return per-material complex refractive index and thickness arrays.
+) -> tuple[
+    Complex[Array, "*batch num_materials"],
+    Float[Array, " num_materials"],
+    Bool[Array, "*batch num_materials"],
+]:
+    """Return per-material complex refractive index, thickness, and invalid-frequency mask.
 
-    The refractive index array has an extra (leading) batch dimension if
-    ``frequency`` is not a scalar, since permittivity and conductivity are
-    frequency-dependent; thickness is not.
+    The refractive index and invalid-mask arrays have an extra (leading) batch
+    dimension if ``frequency`` is not a scalar, since permittivity and
+    conductivity are frequency-dependent; thickness is not.
     """
     frequency = jnp.asarray(frequency)
-    eta_r = jnp.stack(
-        [
-            radio_materials[mat_name].relative_permittivity(frequency)
-            for mat_name in mesh.material_names
-        ],
-        axis=-1,
-    )
-    conductivity = jnp.stack(
-        [
-            radio_materials[mat_name].conductivity(frequency)
-            for mat_name in mesh.material_names
-        ],
-        axis=-1,
-    )
+    if not mesh.material_names:
+        dtype = jnp.result_type(frequency, jnp.float32)
+        cdtype = jnp.complex128 if dtype == jnp.float64 else jnp.complex64
+        return (
+            jnp.empty((*frequency.shape, 0), dtype=cdtype),
+            jnp.empty((0,), dtype=dtype),
+            jnp.empty((*frequency.shape, 0), dtype=bool),
+        )
+    props = [
+        radio_materials[mat_name].properties(frequency)
+        for mat_name in mesh.material_names
+    ]
+    eta_r = jnp.stack([p[0] for p in props], axis=-1)
+    conductivity = jnp.stack([p[1] for p in props], axis=-1)
+    is_invalid = (eta_r < 1.0) | (conductivity < 0.0)
     thickness = jnp.array([
         radio_materials[mat_name].thickness
         if radio_materials[mat_name].thickness is not None
@@ -142,9 +165,11 @@ def _material_arrays(
         for mat_name in mesh.material_names
     ])
     omega = 2.0 * jnp.pi * frequency
-    epsilon_complex = eta_r - 1j * conductivity / (omega[..., None] * epsilon_0)
+    safe_eta_r = jnp.where(is_invalid, 1.0, eta_r)
+    safe_cond = jnp.where(is_invalid, 0.0, conductivity)
+    epsilon_complex = safe_eta_r - 1j * safe_cond / (omega[..., None] * epsilon_0)
     n_complex = jnp.sqrt(epsilon_complex)
-    return n_complex, thickness
+    return n_complex, thickness, is_invalid
 
 
 def _scattering_properties(
@@ -197,7 +222,8 @@ def _scattering_pattern_values(
 
 
 def _take_material_property(
-    prop: Inexact[ArrayLike, "*#batch num_materials"],
+    prop: Inexact[ArrayLike, "*#batch num_materials"]
+    | Bool[ArrayLike, "*#batch num_materials"],
     mat_indices: Int[Array, "*batch order"],
 ) -> Array:
     """Gather a per-material property array at the given per-bounce material indices.
@@ -210,15 +236,19 @@ def _take_material_property(
     Returns:
         The gathered per-bounce property array.
     """
-    prop = jnp.broadcast_to(
-        jnp.asarray(prop), (*mat_indices.shape[:-1], jnp.shape(prop)[-1])
-    )
-    gathered = jnp.take_along_axis(
-        jnp.broadcast_to(prop[..., None, :], (*mat_indices.shape, prop.shape[-1])),
-        mat_indices[..., None],
-        axis=-1,
-    )
+    prop_arr = jnp.asarray(prop)
+    batch = jnp.broadcast_shapes(prop_arr.shape[:-1], mat_indices.shape[:-1])
+    order = mat_indices.shape[-1]
+    num_mats = prop_arr.shape[-1]
+    prop_b = jnp.broadcast_to(prop_arr[..., None, :], (*batch, order, num_mats))
+    idx_b = jnp.broadcast_to(mat_indices, (*batch, order))
+    gathered = jnp.take_along_axis(prop_b, idx_b[..., None], axis=-1)
     return gathered[..., 0]
+
+
+def _active_path_mask(paths: TracedPaths) -> Bool[Array, " *batch"]:
+    """Return a boolean mask of active paths for runtime validation checks."""
+    return paths.mask > 0.0 if paths.mask.dtype != jnp.bool_ else paths.mask
 
 
 def _surface_interaction_geometry(
@@ -251,16 +281,11 @@ def _surface_interaction_geometry(
         msg = "Mesh must contain face materials to compute surface interactions."
         raise ValueError(msg)
 
-    n_complex, thickness = _material_arrays(mesh, radio_materials, frequency)
+    n_complex, thickness, is_invalid_mat = _material_arrays(
+        mesh, radio_materials, frequency
+    )
 
-    # This method may run on bounces that are not actually a REFLECTION or
-    # TRANSMISSION interaction (its result is discarded later, based on
-    # 'interaction_types') -- in particular, for a DIFFRACTION bounce,
-    # 'objects' holds a half-edge index, which is generally out of bounds
-    # for a triangle-indexed array; clip it to avoid NaN-filled out-of-bounds
-    # gathers, which would otherwise poison the 'jnp.where'-based
-    # combination in 'GeometricFieldSolver.transition_matrices'.
-    obj_indices = jnp.clip(paths.objects[..., 1:-1], 0, mesh.num_triangles - 1)
+    obj_indices = jnp.clip(paths.objects[..., 1:-1], 0, max(mesh.num_triangles - 1, 0))
     mat_indices = jnp.take(mesh.face_materials, obj_indices, axis=0)
     obj_normals = jnp.take(mesh.normals, obj_indices, axis=0)
 
@@ -269,6 +294,16 @@ def _surface_interaction_geometry(
     k_in = k[..., :-1, :]
 
     n_r_val = _take_material_property(n_complex, mat_indices)
+    invalid_val = _take_material_property(is_invalid_mat, mat_indices)
+    active_bounces = _active_path_mask(paths)[..., None] & (
+        paths.interaction_types != InteractionType.NONE
+    )
+    n_r_val = eqx.error_if(
+        n_r_val,
+        jnp.any(invalid_val & active_bounces),
+        "Material electrical properties are out of their valid frequency range "
+        "(relative permittivity < 1 or conductivity < 0) for an active interaction.",
+    )
     thickness_val = jnp.take(thickness, mat_indices, axis=0)
     cos_theta_i = jnp.sum(obj_normals * -k_in, axis=-1)
     wavelength = c / frequency
@@ -336,13 +371,7 @@ def _reflection_matrix_core(
     in_rot = sp_rotation_matrix(theta_in, phi_in, e_i_s, e_i_p)
     out_rot = sp_rotation_matrix(e_r_s, e_r_p, theta_out, phi_out)
 
-    zero = jnp.zeros_like(r_s)
-    d_j = jnp.stack(
-        [jnp.stack([r_s, zero], axis=-1), jnp.stack([zero, r_p], axis=-1)],
-        axis=-2,
-    )
-
-    return jnp.matmul(out_rot, jnp.matmul(d_j, in_rot))
+    return _diag_sandwich(out_rot, r_s, r_p, in_rot)
 
 
 @eqx.filter_jit
@@ -432,11 +461,9 @@ def _transmission_matrix_core(
     Returns:
         One transition matrix per bounce.
     """
-    # This method may run on bounces that are not actually a
-    # TRANSMISSION interaction (its result is discarded later, based on
-    # 'interaction_types'); only complain about a missing thickness for
-    # bounces that are actually used as a transmission.
-    is_transmission = paths.interaction_types == InteractionType.TRANSMISSION
+    is_transmission = (
+        paths.interaction_types == InteractionType.TRANSMISSION
+    ) & _active_path_mask(paths)[..., None]
     thickness_val = eqx.error_if(
         thickness_val,
         jnp.any((thickness_val < 0.0) & is_transmission),
@@ -461,13 +488,7 @@ def _transmission_matrix_core(
     in_rot = sp_rotation_matrix(theta_in, phi_in, e_i_s, e_i_p)
     out_rot = sp_rotation_matrix(e_i_s, e_i_p, theta_in, phi_in)
 
-    zero = jnp.zeros_like(t_s)
-    d_j = jnp.stack(
-        [jnp.stack([t_s, zero], axis=-1), jnp.stack([zero, t_p], axis=-1)],
-        axis=-2,
-    )
-
-    return jnp.matmul(out_rot, jnp.matmul(d_j, in_rot))
+    return _diag_sandwich(out_rot, t_s, t_p, in_rot)
 
 
 @eqx.filter_jit
@@ -477,6 +498,7 @@ def _diffraction_matrix_core(
     frequency: Float[Array, "*#batch"],
     n_complex: Complex[Array, "*#freq_batch num_materials"],
     thickness: Float[Array, " num_materials"],
+    is_invalid_mat: Bool[Array, "*#freq_batch num_materials"],
     resolved_tx_wf: Float[ArrayLike, "*#batch"]
     | tuple[Float[ArrayLike, "*#batch"], Float[ArrayLike, "*#batch"]]
     | tuple[
@@ -591,15 +613,24 @@ def _diffraction_matrix_core(
     matn_idx = jnp.take(mesh.face_materials, primn, axis=0)
     n_r_o = _take_material_property(n_complex, mat0_idx)
     n_r_n = _take_material_property(n_complex, matn_idx)
-    # A material with no explicit thickness uses the '-1' sentinel
-    # (meaning "infinite half-space", see '_material_arrays'); passed
-    # through as-is, 'diffraction_coefficients' resolves this sentinel
-    # per-element the same way '_get_reflection_coefficients' does for
-    # plain REFLECTION.
+    invalid_o = _take_material_property(is_invalid_mat, mat0_idx)
+    invalid_n = _take_material_property(is_invalid_mat, matn_idx)
+    active_diff = (
+        paths.interaction_types == InteractionType.DIFFRACTION
+    ) & _active_path_mask(paths)[..., None]
+    n_r_o = eqx.error_if(
+        n_r_o,
+        jnp.any((invalid_o | invalid_n) & active_diff),
+        "Material electrical properties are out of their valid frequency range "
+        "(relative permittivity < 1 or conductivity < 0) for an active diffraction.",
+    )
     d_o = jnp.take(thickness, mat0_idx, axis=0)
     d_n = jnp.take(thickness, matn_idx, axis=0)
 
-    wavenumber = jnp.broadcast_to(2.0 * jnp.pi * frequency / c, wedge_n.shape)
+    k_freq = 2.0 * jnp.pi * frequency[..., None] / c
+    wavenumber = jnp.broadcast_to(
+        k_freq, jnp.broadcast_shapes(k_freq.shape, wedge_n.shape)
+    )
     D_s, D_h = diffraction_coefficients(  # ruff: ignore[non-lowercase-variable-in-function]
         wavenumber,
         wedge_n,
@@ -627,13 +658,7 @@ def _diffraction_matrix_core(
     in_rot = sp_rotation_matrix(theta_in, phi_in, tau_hat_prime, phi_hat_prime)
     out_rot = sp_rotation_matrix(tau_hat_d, phi_hat_d, theta_out, phi_out)
 
-    zero = jnp.zeros_like(D_s)
-    d_j = jnp.stack(
-        [jnp.stack([-D_s, zero], axis=-1), jnp.stack([zero, -D_h], axis=-1)],
-        axis=-2,
-    )
-
-    return jnp.matmul(out_rot, jnp.matmul(d_j, in_rot))
+    return _diag_sandwich(out_rot, -D_s, -D_h, in_rot)
 
 
 class AbstractFieldSolver(eqx.Module):
@@ -1008,11 +1033,19 @@ class GeometricFieldSolver(AbstractFieldSolver):
             raise ValueError(msg)
 
         frequency = jnp.asarray(frequency)
-        n_complex, thickness = _material_arrays(mesh, self._radio_materials, frequency)
+        n_complex, thickness, is_invalid_mat = _material_arrays(
+            mesh, self._radio_materials, frequency
+        )
         resolved_tx_wf = self._resolve_tx_wavefront_radii(paths)
 
         return _diffraction_matrix_core(
-            paths, mesh, frequency, n_complex, thickness, resolved_tx_wf
+            paths,
+            mesh,
+            frequency,
+            n_complex,
+            thickness,
+            is_invalid_mat,
+            resolved_tx_wf,
         )
 
     def scattering_matrix(
@@ -1437,7 +1470,10 @@ class GeometricFieldSolver(AbstractFieldSolver):
         a_r = a_r * spreading_factor * gouy_phase * phase_shift
         a = a_r * (wavelength / (4 * jnp.pi))
 
-        return a * paths.mask
+        if paths.mask.dtype == jnp.bool_:
+            return jnp.where(paths.mask, a, jnp.zeros_like(a))
+        is_pos = paths.mask > 0.0
+        return jnp.where(is_pos, a * paths.mask, jnp.zeros_like(a))
 
     def spreading_factor(
         self,
