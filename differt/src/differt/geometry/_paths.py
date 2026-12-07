@@ -25,20 +25,32 @@ if TYPE_CHECKING:
 def _cell_ids(
     array: Shaped[Array, "batch n"],
 ) -> Int[Array, " batch"]:
-    def scan_fun(
-        indices: Int[Array, " batch"],
-        row_and_index: tuple[Shaped[Array, " n"], Int[Array, ""]],
-    ) -> tuple[Int[Array, " batch"], None]:
-        row, index = row_and_index
-        indices = jnp.where((array == row).all(axis=-1), index, indices)
-        return indices, None
+    """Assign each row the lowest batch index whose row equals it.
 
-    return jax.lax.scan(
-        scan_fun,
-        init=jnp.empty(array.shape[0], dtype=jnp.int32),
-        xs=(array, jnp.arange(array.shape[0])),
-        reverse=True,
-    )[0]
+    Returns:
+        Canonical row index per batch entry.
+    """
+    batch, n = array.shape
+    if batch == 0:
+        return jnp.empty((0,), dtype=jnp.int32)
+    if n == 0:
+        return jnp.zeros((batch,), dtype=jnp.int32)
+
+    orig_idx = jnp.arange(batch, dtype=jnp.int32)
+    keys = (orig_idx, *(array[:, col] for col in range(n - 1, -1, -1)))
+    order = jnp.lexsort(keys)
+    sorted_rows = array[order]
+    sorted_orig = orig_idx[order]
+
+    is_new = jnp.concatenate([
+        jnp.array([True]),
+        jnp.any(sorted_rows[1:] != sorted_rows[:-1], axis=-1),
+    ])
+    run_min_pos = jnp.where(is_new, jnp.arange(batch, dtype=jnp.int32), -1)
+    run_start = jax.lax.associative_scan(jnp.maximum, run_min_pos)
+    sorted_cell_ids = sorted_orig[run_start]
+
+    return jnp.empty((batch,), dtype=jnp.int32).at[order].set(sorted_cell_ids)
 
 
 @jax.jit
@@ -318,26 +330,46 @@ class TracedPaths(eqx.Module):
             raise ValueError(msg)
 
         size = batch[axis]
+        if size == 0:
+            return self
 
-        objects = jnp.moveaxis(self.objects, axis if axis >= 0 else axis - 1, -2)
-        indices = jnp.arange(size, dtype=objects.dtype)
+        move_axis = axis if axis >= 0 else axis - 1
+        objects = jnp.moveaxis(self.objects, move_axis, -2)
+        itypes = jnp.moveaxis(self.interaction_types, move_axis, -2)
+        mask_moved = jnp.moveaxis(self.mask, axis, -1)
+        # Prioritize valid (or higher-confidence) entries ahead of invalid duplicates
+        # so an invalid slot can never shadow a valid path with identical keys.
+        priority = (
+            (~mask_moved).astype(jnp.int32)
+            if mask_moved.dtype == jnp.bool_
+            else -mask_moved
+        )
+        orig_idx = jnp.arange(size, dtype=jnp.int32)
 
         def f(
-            objects: Int[Array, "axis_length path_length"],
+            obj: Int[Array, "axis_length path_length"],
+            it: Int[Array, "axis_length order"],
+            prio: Num[Array, " axis_length"],
         ) -> Bool[Array, " axis_length"]:
-            _, index = jnp.unique(
-                objects,
-                axis=0,
-                size=size,
-                return_index=True,
+            combined = jnp.concatenate((obj, it), axis=-1)
+            n_cols = combined.shape[-1]
+            keys = (
+                orig_idx,
+                prio,
+                *(combined[:, col] for col in range(n_cols - 1, -1, -1)),
             )
-
-            return jnp.isin(indices, index)
+            order = jnp.lexsort(keys)
+            sorted_combined = combined[order]
+            is_first = jnp.concatenate([
+                jnp.array([True]),
+                jnp.any(sorted_combined[1:] != sorted_combined[:-1], axis=-1),
+            ])
+            return jnp.zeros(size, dtype=bool).at[order].set(is_first)
 
         for _ in range(max(ndim - 1, 0)):
             f = jax.vmap(f)
 
-        non_duplicates = f(objects)
+        non_duplicates = f(objects, itypes, priority)
         non_duplicates = jnp.moveaxis(non_duplicates, -1, axis)
 
         return eqx.tree_at(
@@ -513,7 +545,9 @@ class TracedPaths(eqx.Module):
         *batch, path_length = self.objects.shape
 
         objects = self.objects.reshape((-1, path_length))
-        return _cell_ids(objects).reshape(batch)
+        itypes = self.interaction_types.reshape((objects.shape[0], path_length - 2))
+        keys = jnp.concatenate((objects, itypes), axis=-1)
+        return _cell_ids(keys).reshape(batch)
 
     def __iter__(self) -> Iterator["TracedPaths"]:
         """Return an iterator over masked paths.

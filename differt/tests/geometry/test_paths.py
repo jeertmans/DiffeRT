@@ -473,6 +473,25 @@ class TestTracedPaths:
             masked_sub_by_type[0].vertices, paths.masked().vertices
         )
 
+    def test_mask_duplicate_objects_interaction_types_and_validity(self) -> None:
+        vertices = jnp.zeros((4, 3, 3))
+        objects = jnp.array([
+            [0, 1, 0],  # invalid reflection duplicate
+            [0, 1, 0],  # valid reflection (must survive!)
+            [0, 1, 0],  # valid scattering (different interaction type -> must survive!)
+            [0, 1, 0],  # duplicate valid reflection (must be masked)
+        ])
+        interaction_types = jnp.array([[0], [0], [3], [0]])
+        mask = jnp.array([False, True, True, True])
+        paths = TracedPaths(
+            vertices=vertices,
+            objects=objects,
+            mask=mask,
+            interaction_types=interaction_types,
+        )
+        dedup = paths.mask_duplicate_objects()
+        chex.assert_trees_all_equal(dedup.mask, jnp.array([False, True, True, False]))
+
 
 class TestLaunchedPaths:
     def test_init(self, key: PRNGKeyArray) -> None:
