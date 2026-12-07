@@ -1306,6 +1306,23 @@ class TestScatteringMatrix:
             assert jnp.all(jnp.isfinite(mat))
             assert jnp.any(mat != 0.0)
 
+    def test_transition_matrices_dispatches_scattering(self) -> None:
+        paths = _single_bounce_paths(
+            [0.0, 0.0, 1.0],
+            [5.0, 0.0, 0.0],
+            [10.0, 0.0, 1.0],
+            InteractionType.SCATTERING,
+        )
+        mesh = _ground_plane_mesh("Concrete")
+        solver = GeometricFieldSolver(
+            radio_materials={"Concrete": self._scattering_material(s=0.5, xpd=0.2)}
+        )
+
+        direct = solver.scattering_matrix(paths, mesh, 1e9)
+        dispatched = solver.transition_matrices(paths, mesh, 1e9)
+
+        chex.assert_trees_all_close(dispatched, direct)
+
 
 class TestPolarizationVariants:
     """Exercises the non-string branches of ``tx_polarization``/``rx_polarization``.
