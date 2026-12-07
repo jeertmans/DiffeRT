@@ -204,6 +204,13 @@ class TestDiGraph:
         assert graph.all_paths_array(0, 1, depth).shape == (0, depth)
         assert list(graph.all_paths_array_chunks(0, 1, depth, chunk_size=2)) == []
 
+    @pytest.mark.parametrize("fast_mode", [True, False])
+    def test_disconnect_target_node(self, fast_mode: bool) -> None:
+        graph = DiGraph.from_complete_graph(CompleteGraph(4))
+        graph.disconnect_nodes(3, fast_mode=fast_mode)
+        assert list(graph.all_paths(0, 3, depth=3)) == []
+        assert graph.all_paths(0, 3, depth=3).count() == 0
+
     def test_input_validation_errors(self) -> None:
         cg = CompleteGraph(3)
         with pytest.raises(ValueError, match="chunk_size"):
@@ -240,10 +247,3 @@ class TestDiGraph:
         it_ext = CompleteGraph(1).all_paths(1, 2, depth=3)
         assert len(it_ext) == 1
         assert it_ext.count() == 1
-
-    @pytest.mark.parametrize("fast_mode", [True, False])
-    def test_disconnect_target_node(self, fast_mode: bool) -> None:
-        graph = DiGraph.from_complete_graph(CompleteGraph(4))
-        graph.disconnect_nodes(3, fast_mode=fast_mode)
-        assert list(graph.all_paths(0, 3, depth=3)) == []
-        assert graph.all_paths(0, 3, depth=3).count() == 0
