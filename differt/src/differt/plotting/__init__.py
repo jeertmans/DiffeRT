@@ -9,7 +9,7 @@ Plotting utilities for DiffeRT objects.
 
 .. note::
 
-    Backend names are **case-sensitive**.
+    Backend names are **case-insensitive**.
 
 
 Backend-specific notes

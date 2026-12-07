@@ -109,12 +109,7 @@ def test_draw_image(
     if channels is not None:
         data = (np.stack([data] * channels, axis=-1)) / data.max()
 
-    if backend == "matplotlib" and channels is not None:
-        expectation = pytest.raises(TypeError, match="Input z must be 2D")
-    else:
-        expectation = does_not_raise()
-
-    with use(backend), expectation:
+    with use(backend):
         _ = draw_image(data, x=x if pass_xy else None, y=y if pass_xy else None)
 
 
@@ -196,3 +191,26 @@ def test_draw_surface(
             z=Z,
             colors=X * X + Y * Y + Z * Z if pass_colors else None,
         )
+
+
+@pytest.mark.parametrize("backend", [vispy, matplotlib, plotly])
+def test_draw_empty_mesh_and_int_paths_and_uniform_surface(
+    backend: LiteralString,
+) -> None:
+    with use(backend):
+        _ = draw_mesh(np.empty((0, 3)), np.empty((0, 3), dtype=int))
+
+    int_paths = np.array([[[0, 0, 0], [1, 0, 0]], [[0, 5, 0], [1, 5, 0]]], dtype=int)
+    with use(backend):
+        out = draw_paths(int_paths)
+
+    if backend == "matplotlib":
+        xs, _, _ = out.axes[0].lines[0].get_data_3d()
+        assert np.isnan(xs[2])
+    elif backend == "plotly":
+        assert np.isnan(out.data[0].x[2])
+
+    if backend == "matplotlib":
+        z = np.zeros((4, 4))
+        with use(backend), pytest.warns(UserWarning, match="RGB or RGBA"):
+            _ = draw_surface(z=z, colors=np.ones((4, 4)))

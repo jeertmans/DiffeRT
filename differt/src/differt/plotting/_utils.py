@@ -54,10 +54,26 @@ class _Config:
 
     @contextmanager
     def with_defaults(self, /, **defaults: Any) -> Generator[None, None, None]:
-        old_defaults = self.defaults
         with self.lock:
+            old_defaults = self.defaults
             try:
                 self.defaults = replace(self.defaults, **defaults)
+                yield
+            finally:
+                self.defaults = old_defaults
+
+    @contextmanager
+    def with_updated_defaults(
+        self, /, backend: BackendName, **kwargs: Any
+    ) -> Generator[None, None, None]:
+        """Atomically merge ``kwargs`` with current default kwargs for the duration of the context."""
+        with self.lock:
+            old_defaults = self.defaults
+            try:
+                merged_kwargs = {**self.defaults.kwargs, **kwargs}
+                self.defaults = replace(
+                    self.defaults, backend=backend, kwargs=merged_kwargs
+                )
                 yield
             finally:
                 self.defaults = old_defaults
@@ -224,9 +240,9 @@ def update_defaults(backend: str | None = None, **kwargs: Any) -> BackendName:
     """
     backend = get_backend(backend)
 
-    kwargs = {**config.defaults.kwargs, **kwargs}
-
-    config.set_defaults(backend=backend, kwargs=kwargs)
+    with config.lock:
+        merged_kwargs = {**config.defaults.kwargs, **kwargs}
+        config.set_defaults(backend=backend, kwargs=merged_kwargs)
     return backend
 
 
@@ -286,9 +302,8 @@ def use(
         Using plotly backend with args = (), kwargs = {'color': 'black'}
     """
     backend = get_backend(backend)
-    kwargs = {**config.defaults.kwargs, **kwargs}
 
-    with config.with_defaults(backend=backend, kwargs=kwargs):
+    with config.with_updated_defaults(backend=backend, **kwargs):
         yield backend
 
 
@@ -392,6 +407,7 @@ def dispatch(fun: Callable[P, T]) -> _Dispatcher[P, T]:
         Raises:
             ValueError: If the backend is not supported.
         """
+        backend = backend.lower()
         if backend not in SUPPORTED_BACKENDS:
             msg = (
                 f"Unsupported backend '{backend}', "
@@ -717,7 +733,5 @@ def reuse(
 
     kwargs = {**backend_kwargs, **kwargs} if pass_all_kwargs else backend_kwargs
 
-    with config.with_defaults(
-        backend=backend, kwargs={**config.defaults.kwargs, **kwargs}
-    ):
+    with config.with_updated_defaults(backend=backend, **kwargs):
         yield canvas_or_fig

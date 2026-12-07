@@ -123,8 +123,12 @@ def _(
 
     kwargs.pop("face_colors", None)
 
-    x, y, z = np.asarray(vertices).T
+    vertices = np.asarray(vertices)
     triangles = np.asarray(triangles)
+    if vertices.size == 0 or triangles.size == 0:
+        return fig
+
+    x, y, z = vertices.T
     ax.plot_trisurf(x, y, z, triangles=triangles, **kwargs)
 
     return fig
@@ -157,8 +161,13 @@ def _(
     ) is not None and "facecolor" not in kwargs:
         kwargs["facecolor"] = face_colors
 
-    x, y, z = np.asarray(vertices).T
-    i, j, k = np.asarray(triangles).T
+    vertices = np.asarray(vertices)
+    triangles = np.asarray(triangles)
+    if vertices.size == 0 or triangles.size == 0:
+        return fig
+
+    x, y, z = vertices.T
+    i, j, k = triangles.T
 
     return fig.add_mesh3d(x=x, y=y, z=z, i=i, j=j, k=k, **kwargs)
 
@@ -245,8 +254,14 @@ def _(
 ) -> MplFigure:
     fig, ax = process_matplotlib_kwargs(kwargs)
 
-    paths = np.asarray(paths)
-    xs, ys, zs = paths.reshape(-1, *paths.shape[-2:]).T
+    paths = np.asarray(paths, dtype=float)
+    if paths.size == 0:
+        return fig
+    paths = paths.reshape(-1, *paths.shape[-2:])
+    paths = np.concatenate(
+        (paths, np.full((paths.shape[0], 1, 3), np.nan, dtype=float)), axis=-2
+    )
+    xs, ys, zs = paths.reshape(-1, 3).T
 
     ax.plot(xs=xs, ys=ys, zs=zs, **kwargs)
 
@@ -262,10 +277,12 @@ def _(
 
     kwargs.setdefault("mode", "lines")
 
-    paths = np.asarray(paths)
+    paths = np.asarray(paths, dtype=float)
+    if paths.size == 0:
+        return fig
     paths = paths.reshape(-1, *paths.shape[-2:])
     paths = np.concatenate(
-        (paths, np.full((paths.shape[0], 1, 3), np.nan, dtype=paths.dtype)), axis=-2
+        (paths, np.full((paths.shape[0], 1, 3), np.nan, dtype=float)), axis=-2
     )
     x, y, z = paths.reshape(-1, 3).T
     return fig.add_scatter3d(x=x, y=y, z=z, **kwargs)
@@ -494,7 +511,7 @@ def draw_markers(
             passed to :class:`Text<vispy.scene.visuals.Text>`
             if VisPy backend is used.
 
-            By default, ``font_size=1000`` is used.
+            By default, ``font_size=400`` is used.
         kwargs: Keyword arguments passed to
             :class:`Markers<vispy.scene.visuals.Markers>`,
             :meth:`scatter<mpl_toolkits.mplot3d.axes3d.Axes3D.scatter>`,
@@ -654,9 +671,6 @@ def draw_image(
     Returns:
         The resulting plot output.
 
-    Warning:
-        Matplotlib backend requires ``data`` to be either an RGB or an RGBA array.
-
     Examples:
         The following example shows how to plot a 2-D image,
         without and with axis scaling.
@@ -729,7 +743,7 @@ def _(
         xmin = np.min(x)
         xmax = np.max(x)
         xshift = xmin
-        xscale = abs(xmax - xmin) / m
+        xscale = abs(xmax - xmin) / n
     else:
         xshift = 0.0
         xscale = 1.0
@@ -738,7 +752,7 @@ def _(
         ymin = np.min(y)
         ymax = np.max(y)
         yshift = ymin
-        yscale = abs(ymax - ymin) / n
+        yscale = abs(ymax - ymin) / m
     else:
         yshift = 0.0
         yscale = 1.0
@@ -772,7 +786,14 @@ def _(
 
     y = np.arange(m) if y is None else np.asarray(y)
 
-    ax.contourf(x, y, data, offset=z0, **kwargs)
+    if data.ndim == 3 and data.shape[-1] in {3, 4}:  # ruff: ignore[magic-value-comparison]
+        if x.ndim == 1 and y.ndim == 1:
+            x, y = np.meshgrid(x, y)
+        z = np.full(x.shape, z0, dtype=float)
+        kwargs.setdefault("shade", False)
+        ax.plot_surface(x, y, z, facecolors=data, **kwargs)
+    else:
+        ax.contourf(x, y, data, offset=z0, **kwargs)
 
     return fig
 
@@ -798,24 +819,27 @@ def _(
 
     if data.ndim == 3 and data.shape[-1] in {3, 4}:  # ruff: ignore[magic-value-comparison]
         rows, cols, channels = data.shape
-        if x is not None and x.ndim == 1 and len(x) == cols:
-            dx = np.diff(x)
+        grid_2d_ndim = 2
+        x_1d = x[0, :] if x is not None and x.ndim == grid_2d_ndim else x
+        if x_1d is not None and x_1d.ndim == 1 and len(x_1d) == cols:
+            dx = np.diff(x_1d)
             dx = np.append(dx, dx[-1]) if len(dx) > 0 else np.array([1.0])
             x_edges = np.concatenate([
-                [x[0] - dx[0] / 2],
-                x[:-1] + dx[:-1] / 2,
-                [x[-1] + dx[-1] / 2],
+                [x_1d[0] - dx[0] / 2],
+                x_1d[:-1] + dx[:-1] / 2,
+                [x_1d[-1] + dx[-1] / 2],
             ])
         else:
             x_edges = np.arange(cols + 1)
 
-        if y is not None and y.ndim == 1 and len(y) == rows:
-            dy = np.diff(y)
+        y_1d = y[:, 0] if y is not None and y.ndim == grid_2d_ndim else y
+        if y_1d is not None and y_1d.ndim == 1 and len(y_1d) == rows:
+            dy = np.diff(y_1d)
             dy = np.append(dy, dy[-1]) if len(dy) > 0 else np.array([1.0])
             y_edges = np.concatenate([
-                [y[0] - dy[0] / 2],
-                y[:-1] + dy[:-1] / 2,
-                [y[-1] + dy[-1] / 2],
+                [y_1d[0] - dy[0] / 2],
+                y_1d[:-1] + dy[:-1] / 2,
+                [y_1d[-1] + dy[-1] / 2],
             ])
         else:
             y_edges = np.arange(rows + 1)
@@ -961,7 +985,7 @@ def _(
         )
         warnings.warn(msg, UserWarning, stacklevel=2)
         levels = np.linspace(data.min(), data.max(), levels + 1)
-    else:
+    elif levels is not None:
         levels = np.asarray(levels)
 
     if fill:
@@ -978,7 +1002,7 @@ def _(
         xmin = np.min(x)
         xmax = np.max(x)
         xshift = xmin
-        xscale = abs(xmax - xmin) / m
+        xscale = abs(xmax - xmin) / n
     else:
         xshift = 0.0
         xscale = 1.0
@@ -987,7 +1011,7 @@ def _(
         ymin = np.min(y)
         ymax = np.max(y)
         yshift = ymin
-        yscale = abs(ymax - ymin) / n
+        yscale = abs(ymax - ymin) / m
     else:
         yshift = 0.0
         yscale = 1.0
@@ -1203,7 +1227,12 @@ def _(
             c_min = colors.min()
             c_max = colors.max()
             colors = np.broadcast_to(colors[..., None], (*colors.shape, 3))
-            colors = (colors - c_min) / (c_max - c_min)
+            denom = c_max - c_min
+            colors = (
+                (colors - c_min) / denom
+                if denom > 0
+                else np.zeros_like(colors, dtype=float)
+            )
         kwargs["facecolors"] = colors
 
     ax.plot_surface(x, y, z, **kwargs)
