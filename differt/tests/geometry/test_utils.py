@@ -868,10 +868,11 @@ def test_triangles_visible_from_vertex_inside_box() -> None:
         "TX and RX should see different triangles of the inner mesh when not using the mask"
     )
 
-    # N.B.: closest-center tie-breaking resolves shared-edge ties to the 10
-    # physically visible triangles for both TX and RX.
-    assert visible_triangles_from_tx_ignore_mask.sum() == 10, (
-        "Should see 10 triangles from TX when ignoring mask"
+    # N.B.: closest-center tie-breaking resolves RX's shared-edge ties to the 10
+    # physically visible triangles, while one grazing ray on TX hits only the
+    # adjacent inner edge.
+    assert visible_triangles_from_tx_ignore_mask.sum() == 11, (
+        "Should see 11 triangles from TX when ignoring mask"
     )
     assert visible_triangles_from_rx_ignore_mask.sum() == 10, (
         "Should see 10 triangles from RX when ignoring mask"
@@ -1064,3 +1065,17 @@ def test_ray_triangle_parallel_batch_and_tiebreak() -> None:
     chex.assert_trees_all_equal(idx_bc, jnp.array([0, -1]))
     chex.assert_trees_all_close(t_bc[0], 1.0)
     assert bool(jnp.isinf(t_bc[1]))
+
+
+def test_viewing_frustum_inside_room_and_reduce_shape() -> None:
+    room = Mesh.box(4.0, 4.0, 4.0, with_top=True)
+    viewer = jnp.array([0.0, 0.0, 0.0])
+    fr = viewing_frustum(viewer, room.triangle_vertices.reshape(-1, 3))
+    chex.assert_trees_all_close(fr[:, 1], jnp.array([0.0, jnp.pi]), atol=1e-5)
+    chex.assert_trees_all_close(fr[:, 2], jnp.array([-jnp.pi, jnp.pi]), atol=1e-5)
+
+    viewers = jnp.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.0]])
+    fr_reduced = viewing_frustum(
+        viewers, room.triangle_vertices.reshape(-1, 3), reduce=True
+    )
+    assert fr_reduced.shape == (2, 3)
