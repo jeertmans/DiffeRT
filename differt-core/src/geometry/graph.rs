@@ -25,6 +25,20 @@ pub trait PathsIterator: Iterator<Item = Vec<NodeId>> {
         None
     }
 
+    /// Write the next path directly into `buf` without allocating a per-path `Vec`.
+    ///
+    /// Returns `true` if a path was written, or `false` if the iterator is exhausted.
+    #[inline]
+    fn write_next_path(&mut self, buf: &mut Vec<NodeId>) -> bool {
+        match self.next() {
+            Some(path) => {
+                buf.extend_from_slice(path.as_ref());
+                true
+            },
+            None => false,
+        }
+    }
+
     /// Collect all paths into a 2D array.
     ///
     /// # Panicking
@@ -37,23 +51,31 @@ pub trait PathsIterator: Iterator<Item = Vec<NodeId>> {
         let mut flat_vec = Vec::new();
         let mut num_paths = 0;
         let depth = match self.depth() {
-            Some(depth) => depth,
+            Some(depth) => {
+                let (lower, _) = self.size_hint();
+                if lower > 0 && depth > 0 {
+                    flat_vec.reserve(lower.saturating_mul(depth));
+                }
+                depth
+            },
             None => {
                 match self.next() {
                     Some(path) => {
                         num_paths += 1;
+                        let depth = path.len();
+                        let (lower, _) = self.size_hint();
+                        flat_vec.reserve((lower + 1).saturating_mul(depth));
                         flat_vec.extend_from_slice(path.as_ref());
-                        path.len() // Depth from first path
+                        depth // Depth from first path
                     },
                     None => return Array2::default((0, 0)), // No path, returning
                 }
             },
         };
 
-        self.for_each(|path| {
+        while self.write_next_path(&mut flat_vec) {
             num_paths += 1;
-            flat_vec.extend_from_slice(path.as_ref());
-        });
+        }
         Array2::from_shape_vec((num_paths, depth), flat_vec).unwrap()
     }
 
@@ -78,36 +100,85 @@ pub struct PathsChunksIter<I> {
 
 impl<I> Iterator for PathsChunksIter<I>
 where
-    I: Iterator<Item = Vec<NodeId>>,
+    I: PathsIterator,
 {
     type Item = Array2<NodeId>;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.iter.next().map(|mut path| {
+        if self.chunk_size == 0 {
+            return None;
+        }
+
+        let mut buf = Vec::new();
+        if let Some(depth) = self.iter.depth() {
+            let (lower, _) = self.iter.size_hint();
+            if lower > 0 && depth > 0 {
+                buf.reserve(self.chunk_size.min(lower).saturating_mul(depth));
+            }
+            if !self.iter.write_next_path(&mut buf) {
+                return None;
+            }
+            if lower == 0 && depth > 0 && self.chunk_size > 1 {
+                let target = match self.iter.size_hint().1 {
+                    Some(upper) => (self.chunk_size - 1).min(upper),
+                    None => self.chunk_size - 1,
+                };
+                buf.reserve(target.saturating_mul(depth));
+            }
             let mut num_paths = 1;
-            let depth = path.len();
-            for _ in 1..(self.chunk_size) {
-                match self.iter.next() {
-                    Some(other_path) => {
-                        path.extend_from_slice(other_path.as_ref());
-                        num_paths += 1;
-                    },
-                    None => break,
+            for _ in 1..self.chunk_size {
+                if self.iter.write_next_path(&mut buf) {
+                    num_paths += 1;
+                } else {
+                    break;
                 }
             }
-            Array2::from_shape_vec((num_paths, depth), path).unwrap()
-        })
+            Some(Array2::from_shape_vec((num_paths, depth), buf).unwrap())
+        } else {
+            if !self.iter.write_next_path(&mut buf) {
+                return None;
+            }
+            let depth = buf.len();
+            if depth > 0 && self.chunk_size > 1 {
+                let target = match self.iter.size_hint().1 {
+                    Some(upper) => (self.chunk_size - 1).min(upper),
+                    None => self.chunk_size - 1,
+                };
+                buf.reserve(target.saturating_mul(depth));
+            }
+            let mut num_paths = 1;
+            for _ in 1..self.chunk_size {
+                if self.iter.write_next_path(&mut buf) {
+                    num_paths += 1;
+                } else {
+                    break;
+                }
+            }
+            Some(Array2::from_shape_vec((num_paths, depth), buf).unwrap())
+        }
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.chunk_size == 0 {
+            return (0, Some(0));
+        }
+
         let (lower, maybe_upper) = self.iter.size_hint();
 
         (
             lower.div_ceil(self.chunk_size),
             maybe_upper.map(|upper| upper.div_ceil(self.chunk_size)),
         )
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        if self.chunk_size == 0 {
+            return 0;
+        }
+        self.iter.count().div_ceil(self.chunk_size)
     }
 }
 
@@ -307,9 +378,9 @@ pub mod complete {
         depth: usize,
         include_from_and_to: bool,
         visited: Vec<NodeId>,
-        counter: Vec<usize>,
         paths_count: usize,
         paths_total_count: usize,
+        overflowed: bool,
     }
 
     impl AllPathsFromCompleteGraphIter {
@@ -324,9 +395,9 @@ pub mod complete {
             use std::cmp::Ordering::*;
 
             let mut visited = Vec::with_capacity(depth);
-            let mut counter = Vec::with_capacity(depth);
-
             let paths_count = 0;
+            let mut overflowed = false;
+
             let paths_total_count = match depth.cmp(&2) {
                 Less => 0,
                 Equal if from == to => 0,
@@ -390,6 +461,7 @@ pub mod complete {
                     };
 
                     exact.unwrap_or_else(|| {
+                        overflowed = true;
                         log::warn!(
                             "OverflowError: overflow occurred when computing the total number of \
                              paths, defaulting to maximum value {}.",
@@ -403,9 +475,6 @@ pub mod complete {
             if paths_total_count > 0 {
                 // Avoid visiting any node if no path exists
                 visited.push(from);
-                counter.push(graph.num_nodes);
-                // `num_nodes` means we visited all
-                // first nodes, because the first node is fixed
             }
 
             Self {
@@ -414,10 +483,66 @@ pub mod complete {
                 depth,
                 include_from_and_to,
                 visited,
-                counter,
                 paths_count,
                 paths_total_count,
+                overflowed,
             }
+        }
+
+        /// Advance to the next valid path, optionally writing it to `buf`.
+        #[inline]
+        fn advance(&mut self, mut buf: Option<&mut Vec<NodeId>>) -> bool {
+            while !self.visited.is_empty() {
+                let prev_depth = self.visited.len(); // Can't be 0
+                let prev_node_id = self.visited[prev_depth - 1];
+
+                // Is it the last node we should add?
+                if prev_depth + 1 >= self.depth {
+                    let found = prev_node_id != self.to;
+                    if found {
+                        if let Some(out) = buf.as_deref_mut() {
+                            if self.include_from_and_to {
+                                out.extend_from_slice(&self.visited);
+                                out.push(self.to);
+                            } else {
+                                out.extend_from_slice(&self.visited[1..]);
+                            }
+                        }
+                        self.paths_count = self.paths_count.saturating_add(1);
+                    }
+
+                    // Update visited nodes
+                    let mut index = prev_depth - 1;
+                    loop {
+                        if index == 0 {
+                            self.visited.pop();
+                            return found;
+                        }
+
+                        let mut next_node = self.visited[index] + 1;
+                        if next_node == self.visited[index - 1] {
+                            next_node += 1;
+                        }
+
+                        if next_node < self.graph.num_nodes {
+                            self.visited[index] = next_node;
+                            break;
+                        } else {
+                            self.visited.pop();
+                            index -= 1;
+                        }
+                    }
+
+                    if found {
+                        return true;
+                    }
+                } else {
+                    // Otherwise, we should visit one more node
+                    let next_node_id = usize::from(prev_node_id == 0);
+                    self.visited.push(next_node_id);
+                }
+            }
+            false
         }
     }
 
@@ -426,78 +551,45 @@ pub mod complete {
 
         #[inline]
         fn next(&mut self) -> Option<Self::Item> {
-            // This is a 'specialized' implementation
-            // of AllPathsFromDiGraphIter, optimized
-            // for complete graphs.
-
-            while !self.visited.is_empty() {
-                let prev_depth = self.visited.len(); // Can't be 0
-                let prev_node_id = self.visited[prev_depth - 1];
-
-                // Is it the last node we should add?
-                if prev_depth + 1 == self.depth {
-                    // Check if not a cycle
-                    let maybe_path = if prev_node_id != self.to {
-                        let path = if self.include_from_and_to {
-                            let mut path = self.visited.clone();
-                            path.push(self.to);
-                            path
-                        } else {
-                            self.visited[1..].to_vec()
-                        };
-                        self.paths_count += 1;
-                        Some(path)
-                    } else {
-                        None
-                    };
-
-                    // Update visited nodes
-                    let mut index = prev_depth - 1;
-                    loop {
-                        if index == 0 {
-                            self.visited.pop();
-                            return maybe_path;
-                        }
-
-                        let prev_count = self.counter[index];
-
-                        if prev_count < self.graph.num_nodes {
-                            self.visited[index] = (self.visited[index] + 1) % self.graph.num_nodes;
-                            self.counter[index] += 1;
-
-                            if self.visited[index] != self.visited[index - 1] {
-                                break;
-                            };
-                        } else {
-                            self.visited.pop();
-                            self.counter.pop();
-                            index -= 1;
-                        }
-                    }
-
-                    if maybe_path.is_some() {
-                        return maybe_path;
-                    }
-                } else {
-                    // Otherwise, we should visit one more node
-                    let (next_node_id, count) = if prev_node_id != 0 {
-                        (0, 1) // First node index is zero, we visited 1 node
-                    } else {
-                        (1, 2) // First node index is one, we alreadi visited 2 nodes
-                        // because the first one was skipped
-                    };
-                    self.visited.push(next_node_id);
-                    self.counter.push(count);
-                }
+            let cap = if self.include_from_and_to {
+                self.depth
+            } else {
+                self.depth.saturating_sub(2)
+            };
+            let mut path = Vec::with_capacity(cap);
+            if self.advance(Some(&mut path)) {
+                Some(path)
+            } else {
+                None
             }
-            None
         }
 
         #[inline]
         fn size_hint(&self) -> (usize, Option<usize>) {
+            if self.visited.is_empty() {
+                return (0, Some(0));
+            }
             let size = self.paths_total_count.saturating_sub(self.paths_count);
 
             (size, Some(size))
+        }
+
+        #[inline]
+        fn count(mut self) -> usize {
+            if self.visited.is_empty() {
+                return 0;
+            }
+            if !self.overflowed {
+                let remaining = self.paths_total_count.saturating_sub(self.paths_count);
+                self.visited.clear();
+                self.paths_count = self.paths_total_count;
+                return remaining;
+            }
+            let mut n = 0usize;
+            while self.advance(None) {
+                n += 1;
+            }
+            n
         }
     }
 
@@ -511,6 +603,11 @@ pub mod complete {
             } else {
                 Some(self.depth.saturating_sub(2))
             }
+        }
+
+        #[inline]
+        fn write_next_path(&mut self, buf: &mut Vec<NodeId>) -> bool {
+            self.advance(Some(buf))
         }
     }
 
@@ -1176,13 +1273,11 @@ pub mod directed {
                 edge_indices,
             }
         }
-    }
 
-    impl Iterator for AllPathsFromDiGraphIter {
-        type Item = Vec<NodeId>;
-
+        /// Advance DFS to the next valid path without allocating intermediate stacks,
+        /// optionally writing the path directly into `buf`.
         #[inline]
-        fn next(&mut self) -> Option<Self::Item> {
+        fn advance(&mut self, mut buf: Option<&mut Vec<NodeId>>) -> bool {
             while let Some(&cur) = self.visited.last() {
                 if self.visited.len() + 1 >= self.depth {
                     let found = self
@@ -1190,22 +1285,20 @@ pub mod directed {
                         .get_adjacent_nodes(cur)
                         .binary_search(&self.to)
                         .is_ok();
-                    let path = if found {
-                        Some(if self.include_from_and_to {
-                            let mut path = Vec::with_capacity(self.depth);
-                            path.extend_from_slice(&self.visited);
-                            path.push(self.to);
-                            path
-                        } else {
-                            self.visited[1..].to_vec()
-                        })
-                    } else {
-                        None
-                    };
+                    if found {
+                        if let Some(out) = buf.as_deref_mut() {
+                            if self.include_from_and_to {
+                                out.extend_from_slice(&self.visited);
+                                out.push(self.to);
+                            } else {
+                                out.extend_from_slice(&self.visited[1..]);
+                            }
+                        }
+                    }
                     self.visited.pop();
                     self.edge_indices.pop();
-                    if path.is_some() {
-                        return path;
+                    if found {
+                        return true;
                     }
                     continue;
                 }
@@ -1217,25 +1310,24 @@ pub mod directed {
                     *idx_ref += 1;
 
                     if self.visited.len() + 2 == self.depth {
+                        // Direct leaf check avoids pushing/popping a penultimate stack frame.
                         if self
                             .graph
                             .get_adjacent_nodes(child)
                             .binary_search(&self.to)
                             .is_ok()
                         {
-                            let path = if self.include_from_and_to {
-                                let mut path = Vec::with_capacity(self.depth);
-                                path.extend_from_slice(&self.visited);
-                                path.push(child);
-                                path.push(self.to);
-                                path
-                            } else {
-                                let mut path = Vec::with_capacity(self.depth.saturating_sub(2));
-                                path.extend_from_slice(&self.visited[1..]);
-                                path.push(child);
-                                path
-                            };
-                            return Some(path);
+                            if let Some(out) = buf.as_deref_mut() {
+                                if self.include_from_and_to {
+                                    out.extend_from_slice(&self.visited);
+                                    out.push(child);
+                                    out.push(self.to);
+                                } else {
+                                    out.extend_from_slice(&self.visited[1..]);
+                                    out.push(child);
+                                }
+                            }
+                            return true;
                         }
                     } else {
                         self.visited.push(child);
@@ -1247,7 +1339,35 @@ pub mod directed {
                 }
             }
 
-            None
+            false
+        }
+    }
+
+    impl Iterator for AllPathsFromDiGraphIter {
+        type Item = Vec<NodeId>;
+
+        #[inline]
+        fn next(&mut self) -> Option<Self::Item> {
+            let cap = if self.include_from_and_to {
+                self.depth
+            } else {
+                self.depth.saturating_sub(2)
+            };
+            let mut path = Vec::with_capacity(cap);
+            if self.advance(Some(&mut path)) {
+                Some(path)
+            } else {
+                None
+            }
+        }
+
+        #[inline]
+        fn count(mut self) -> usize {
+            let mut n = 0usize;
+            while self.advance(None) {
+                n += 1;
+            }
+            n
         }
     }
 
@@ -1259,6 +1379,11 @@ pub mod directed {
             } else {
                 Some(self.depth.saturating_sub(2))
             }
+        }
+
+        #[inline]
+        fn write_next_path(&mut self, buf: &mut Vec<NodeId>) -> bool {
+            self.advance(Some(buf))
         }
     }
 
