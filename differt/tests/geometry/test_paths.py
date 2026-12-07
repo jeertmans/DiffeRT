@@ -8,7 +8,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import pytest
-from jaxtyping import PRNGKeyArray
+from jaxtyping import Array, Float, PRNGKeyArray
 
 from differt.geometry import Mesh, Scene, path_length
 from differt.geometry._paths import (
@@ -472,6 +472,26 @@ class TestTracedPaths:
         chex.assert_trees_all_equal(
             masked_sub_by_type[0].vertices, paths.masked().vertices
         )
+
+    def test_reduce_sanitizes_nan_gradients_on_masked_paths(self) -> None:
+        vertices = jnp.array([
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        ])
+        objects = jnp.array([[0, 0], [0, 0]])
+        mask = jnp.array([True, False])
+
+        def loss(v: Float[Array, "2 2 3"]) -> Float[Array, ""]:
+            p = TracedPaths(
+                vertices=v,
+                objects=objects,
+                mask=mask,
+                interaction_types=jnp.empty((2, 0), dtype=jnp.int32),
+            )
+            return p.reduce(lambda x: jnp.sqrt(jnp.sum(x * x, axis=(-2, -1))))
+
+        grad = jax.grad(loss)(vertices)
+        assert jnp.all(jnp.isfinite(grad))
 
 
 class TestLaunchedPaths:

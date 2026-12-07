@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-fixed)=
+### Fixed
+
+- Fixed zero-norm and pole singularity autodiff `NaN`s in {func}`normalize<differt.geometry.normalize>`, {func}`path_length<differt.geometry.path_length>`, {func}`cartesian_to_spherical<differt.geometry.cartesian_to_spherical>`, {meth}`TracedPaths.reduce<differt.geometry.TracedPaths.reduce>`, and differentiable Warp ray distances (by <gh-user:jeertmans>, in <gh-pr:584>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 

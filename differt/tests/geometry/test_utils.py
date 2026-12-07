@@ -1030,3 +1030,26 @@ def test_sized_iterator() -> None:
     with pytest.raises(TypeError, match=r"This iterator has no fixed length\."):
         len(it3)
     assert list(it3) == items
+
+
+def test_autodiff_finite_at_singularities() -> None:
+    def norm_loss(v: Float[Array, "3"]) -> Float[Array, ""]:
+        u, n = normalize(v)
+        return jnp.sum(u) + n
+
+    assert jnp.all(jnp.isfinite(jax.grad(norm_loss)(jnp.zeros(3))))
+
+    def sph_loss(v: Float[Array, "3"]) -> Float[Array, ""]:
+        return jnp.sum(cartesian_to_spherical(v))
+
+    for pt in (
+        jnp.array([0.0, 0.0, 0.0]),
+        jnp.array([0.0, 0.0, 2.0]),
+        jnp.array([0.0, 0.0, -2.0]),
+    ):
+        assert jnp.all(jnp.isfinite(jax.grad(sph_loss)(pt)))
+
+    def plen_loss(p: Float[Array, "2 3"]) -> Float[Array, ""]:
+        return path_length(p)
+
+    assert jnp.all(jnp.isfinite(jax.grad(plen_loss)(jnp.zeros((2, 3)))))
