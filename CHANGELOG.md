@@ -24,6 +24,16 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-added)=
+### Added
+
+- Added a `zenith` keyword argument (defaulting to `True`) to {func}`deepmimo.export<differt.plugins.deepmimo.export>` to optionally export DeepMIMO v4 elevation angles (`90 - zenith`) in `[-90, 90]` degrees (by <gh-user:jeertmans>, in <gh-pr:580>).
+
+(changelog-unreleased-fixed)=
+### Fixed
+
+- Fixed multi-order AoA indexing, Sionna interaction-code mapping, per-link `_sort`, shallow `asdict`, and $O(C)$ chunk concatenation in {mod}`differt.plugins.deepmimo` (by <gh-user:jeertmans>, in <gh-pr:580>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 

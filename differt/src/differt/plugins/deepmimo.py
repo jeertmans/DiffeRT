@@ -3,14 +3,14 @@
 __all__ = ("DeepMIMO", "export")
 
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import KW_ONLY, asdict
+from dataclasses import KW_ONLY, fields
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeGuard
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jaxtyping import Array, ArrayLike, Bool, Complex, Float, Int, Shaped
+from jaxtyping import Array, ArrayLike, Bool, Complex, Float, Int
 
 from differt.em import (
     GeometricFieldSolver,
@@ -42,41 +42,6 @@ if TYPE_CHECKING:
         SionnaPaths = sionna.rt.Paths
 else:
     SionnaPaths = Any
-
-
-def _pad_and_concat(
-    left: Shaped[Array, "num_tx num_rx num_paths_left num_interactions_left ..."],
-    right: Shaped[Array, "num_tx num_rx num_paths_right num_interactions_right ..."],
-    fill_value: Any,
-) -> Shaped[
-    Array,
-    "num_tx num_rx num_paths_left+num_paths_right max(num_interactions_left,num_interactions_right) ...",
-]:
-    max_num_interactions = max(left.shape[3], right.shape[3])
-    extra_dims_pad = [(0, 0)] * (left.ndim - 4)
-    left = jnp.pad(
-        left,
-        (
-            (0, 0),
-            (0, 0),
-            (0, 0),
-            (0, max_num_interactions - left.shape[3]),
-            *extra_dims_pad,
-        ),
-        constant_values=fill_value,
-    )
-    right = jnp.pad(
-        right,
-        (
-            (0, 0),
-            (0, 0),
-            (0, 0),
-            (0, max_num_interactions - right.shape[3]),
-            *extra_dims_pad,
-        ),
-        constant_values=fill_value,
-    )
-    return jnp.concatenate((left, right), axis=2)
 
 
 class DeepMIMO(eqx.Module, Generic[ArrayType]):
@@ -152,7 +117,7 @@ class DeepMIMO(eqx.Module, Generic[ArrayType]):
         Returns:
             A dictionary where keys are attribute names and values are arrays.
         """
-        return asdict(self)
+        return {f.name: getattr(self, f.name) for f in fields(self)}
 
     def _sort(
         self,
@@ -161,10 +126,15 @@ class DeepMIMO(eqx.Module, Generic[ArrayType]):
         """Utility function to sort the DeepMIMO based on :class:`sionna.rt.Paths`' vertices."""  # ruff: ignore[docstring-missing-returns, docstring-missing-exception]
         if _is_jax_dtype(self):
             vertices = jnp.moveaxis(paths.vertices.jax(), 0, -2)
-            interactions = (
-                jnp.moveaxis(paths.interactions.jax(), 0, -1).astype(self.inter.dtype)
-                - 1
+            # Map Sionna RT interaction codes {0: NONE, 1: SPECULAR, 2: DIFFUSE,
+            # 3: REFRACTION/TRANSMISSION, 4: DIFFRACTION} to DiffeRT InteractionType
+            # {-1: NONE, 0: REFLECTION, 1: DIFFRACTION, 2: SCATTERING, 3: TRANSMISSION}.
+            sionna_raw = jnp.moveaxis(paths.interactions.jax(), 0, -1).astype(jnp.int32)
+            sionna_lut = jnp.array(
+                [-1, 0, 2, 3, 1],
+                dtype=self.inter.dtype,
             )
+            interactions = sionna_lut[jnp.clip(sionna_raw, 0, 4)]
 
             if (
                 vertices.shape[:2] != self.inter_pos.shape[:2]
@@ -218,42 +188,34 @@ class DeepMIMO(eqx.Module, Generic[ArrayType]):
                 constant_values=-1,
             )
 
-            # For each of our own paths (axis 0) and each Sionna path (axis 1),
-            # sum the vertex-position distance over our own valid interactions.
-            distances = jnp.linalg.norm(
-                inter_pos.reshape(-1, 1, max_num_interactions, 3)
-                - vertices_pad.reshape(
-                    1,
-                    -1,
-                    max_num_interactions,
-                    3,
-                ),
-                axis=3,
-            ).sum(
-                axis=2,
-                where=inter.reshape(-1, 1, max_num_interactions) != -1,
+            def _match_pair(
+                ip: Float[Array, "num_paths max_inter 3"],
+                it: Int[Array, "num_paths max_inter"],
+                m: Bool[Array, " num_paths"],
+                vp: Float[Array, "num_sionna max_inter 3"],
+                si: Int[Array, "num_sionna max_inter"],
+            ) -> Int[Array, " num_sionna"]:
+                """Find closest valid matching path index per Sionna path for one (tx, rx) pair.
+
+                Returns:
+                    Best-matching path indices of shape ``(num_sionna,)``.
+                """
+                diff = ip[:, None, :, :] - vp[None, :, :, :]
+                dist = jnp.linalg.norm(diff, axis=-1).sum(
+                    axis=-1,
+                    where=it[:, None, :] != -1,
+                )
+                matches = (it[:, None, :] == si[None, :, :]).all(axis=-1) & m[:, None]
+                dist = jnp.where(matches, dist, jnp.inf)
+                return dist.argmin(axis=0)
+
+            indices = jax.vmap(jax.vmap(_match_pair))(
+                inter_pos, inter, self.mask, vertices_pad, interactions_pad
             )
-            # Pairs whose interaction pattern doesn't match are disqualified
-            # (infinite distance), so that only structurally-compatible paths
-            # can be matched based on their (real) position distance. This must
-            # be applied after the sum (rather than via its 'initial' argument)
-            # because 'jnp.sum' silently ignores 'initial' when 'where' excludes
-            # every element being reduced, e.g., for line-of-sight paths.
-            matches = (
-                inter.reshape(-1, 1, max_num_interactions)
-                == interactions_pad.reshape(1, -1, max_num_interactions)
-            ).all(axis=-1)
-            distances = jnp.where(matches, distances, jnp.inf)
-            # For each Sionna path, find the index of our own closest-matching
-            # path (not the other way around), so that gathering with 'indices'
-            # below correctly reorders our paths into Sionna's order, even when
-            # the correspondence between the two orderings is not an involution.
-            indices = distances.argmin(axis=0)
 
             orig_shape_prefix = (self.num_tx, self.num_rx, self.num_paths)
-            target_shape_prefix = (*vertices.shape[:3],)
 
-            def sort_fn(x: Array) -> Array:
+            def sort_fn(x: Any) -> Any:
                 if (
                     x is None
                     or not isinstance(x, (np.ndarray, jax.Array))
@@ -261,11 +223,7 @@ class DeepMIMO(eqx.Module, Generic[ArrayType]):
                 ):
                     return x
 
-                y = x.reshape(-1, *x.shape[len(orig_shape_prefix) :])
-                y = y[indices, ...]
-                return y.reshape(
-                    *target_shape_prefix, *x.shape[len(orig_shape_prefix) :]
-                )
+                return jax.vmap(jax.vmap(lambda arr, idx: arr[idx, ...]))(x, indices)
 
             return jax.tree.map(sort_fn, self)
 
@@ -291,7 +249,7 @@ class DeepMIMO(eqx.Module, Generic[ArrayType]):
 
     def iter_paths(
         self,
-    ) -> SizedIterator[Float[Array, "num_tx num_rx num_paths num_interactions 3"]]:
+    ) -> SizedIterator[Float[Array, "num_valid_paths path_length 3"]]:
         """
         Return an iterator over the path vertices in this DeepMIMO object.
 
@@ -299,13 +257,10 @@ class DeepMIMO(eqx.Module, Generic[ArrayType]):
             An iterator of path vertices, grouped by ascending number of interactions, from
             ``0`` to ``max_num_interactions``.
         """
-        # TODO: test this method
         if _is_jax_dtype(self):
             max_num_interactions = self.inter.shape[-1]
 
-            def it() -> Iterator[
-                Float[Array, "num_tx num_rx num_paths num_interactions 3"]
-            ]:
+            def it() -> Iterator[Float[Array, "num_valid_paths path_length 3"]]:
                 num_interactions = jnp.min(
                     jnp.broadcast_to(
                         jnp.arange(max_num_interactions), self.inter.shape
@@ -376,9 +331,10 @@ class DeepMIMO(eqx.Module, Generic[ArrayType]):
         """
         with reuse(**kwargs, pass_all_kwargs=True) as output:
             for paths in self.iter_paths():
-                draw_paths(
-                    paths,
-                )
+                if paths.shape[0] > 0:
+                    draw_paths(
+                        paths,
+                    )
 
         return output
 
@@ -417,7 +373,16 @@ def _process_chunk(
     """
     # [num_tx num_rx num_paths order+1 3]
     path_segments = jnp.diff(paths.vertices, axis=-2)
-    k, _ = normalize(path_segments, keepdims=True)
+    # In combined multi-order TracedPaths, lower-order paths are padded with
+    # repeated RX vertices so trailing segments are zero; index the actual
+    # final active segment using the count of non-NONE interactions.
+    num_active = jnp.sum(paths.interaction_types != InteractionType.NONE, axis=-1)
+    dod_seg = path_segments[..., 0, :]
+    doa_seg = jnp.take_along_axis(
+        path_segments, num_active[..., None, None], axis=-2
+    ).squeeze(axis=-2)
+    k_d, _ = normalize(dod_seg)
+    k_a, _ = normalize(-doa_seg)
 
     # [num_tx num_rx num_paths]
     fields_chunk = compute_received_fields(paths, mesh, frequency, solver=solver)
@@ -427,8 +392,8 @@ def _process_chunk(
         paths.objects[..., 1:-1],
         paths.interaction_types,
         paths.vertices[..., 1:-1, :],
-        k[..., 0, :],
-        -k[..., -1, :],
+        k_d,
+        k_a,
         fields_chunk,
         delay_chunk,
         paths.mask,
@@ -442,6 +407,7 @@ def export(
     radio_materials: Mapping[str, Material] | None = None,
     frequency: Float[ArrayLike, ""],
     include_primitives: bool = False,
+    zenith: bool = True,
     polarization: (
         Literal["V", "H"]
         | Float[ArrayLike, "3"]
@@ -470,6 +436,11 @@ def export(
             If not provided, :data:`materials<differt.em._material.materials>` will be used.
         frequency: The operating frequency (in Hz).
         include_primitives: If :data:`True`, include the primitive indices in the output.
+        zenith: If :data:`True` (default), ``aoa_el`` and ``aod_el`` store zenith
+            (polar) angles in ``[0, 180]`` degrees (measured from ``+z``, matching
+            Sionna RT). If :data:`False`, they store elevation angles
+            ``90 - zenith`` in ``[-90, 90]`` degrees (measured from the XY-plane,
+            matching DeepMIMO v4).
         polarization: The antennas polarization.
             Can be either ``"V"`` (vertical, z-axis up), ``"H"`` (horizontal, x-axis up),
             a 3D unit vector, or a tuple of ``(tx_polarization, rx_polarization)``.
@@ -505,25 +476,14 @@ def export(
     rx_pos = scene.receivers.reshape(-1, 3)
     num_rx = rx_pos.shape[0]
 
-    # Channel coefficients (received complex fields) array
-    a_all = jnp.zeros((num_tx, num_rx, 0), dtype=complex)
-
-    # Direction of departure (DoD) and direction of arrival (DoA) segments
-    k_d = jnp.zeros((num_tx, num_rx, 0, 3), dtype=float)
-    k_a = jnp.zeros_like(k_d)
-    # Path delays
-    delay = jnp.zeros((num_tx, num_rx, 0), dtype=float)
-    if include_primitives:
-        # Primitive indices
-        primitives = jnp.zeros((num_tx, num_rx, 0, 0), dtype=int)
-    else:
-        primitives = None
-    # Interaction types
-    inter = jnp.zeros((num_tx, num_rx, 0, 0), dtype=int)
-    # Interaction point positions
-    inter_pos = jnp.zeros((num_tx, num_rx, 0, 0, 3), dtype=float)
-    # Mask for valid paths
-    mask = jnp.zeros((num_tx, num_rx, 0), dtype=bool)
+    primitives_chunks: list[Int[Array, "num_tx num_rx num_paths order"]] = []
+    inter_chunks: list[Int[Array, "num_tx num_rx num_paths order"]] = []
+    inter_pos_chunks: list[Float[Array, "num_tx num_rx num_paths order 3"]] = []
+    k_d_chunks: list[Float[Array, "num_tx num_rx num_paths 3"]] = []
+    k_a_chunks: list[Float[Array, "num_tx num_rx num_paths 3"]] = []
+    a_chunks: list[Complex[Array, "num_tx num_rx num_paths"]] = []
+    delay_chunks: list[Float[Array, "num_tx num_rx num_paths"]] = []
+    mask_chunks: list[Bool[Array, "num_tx num_rx num_paths"]] = []
 
     for paths in paths_iter:
         # Reshape any batch of tx and rx positions into the expected shape
@@ -540,36 +500,66 @@ def export(
             mask_chunk,
         ) = _process_chunk(paths, scene.mesh, frequency, solver)
 
-        # [num_tx num_rx num_paths max_num_interactions]
-        if primitives is not None:
-            primitives = _pad_and_concat(
-                primitives,
-                objects_slice,
-                fill_value=InteractionType.NONE,
-            )
-        # [num_tx num_rx num_paths max_num_interactions]
-        inter = _pad_and_concat(
-            inter,
-            inter_slice,
-            fill_value=InteractionType.NONE,
+        if include_primitives:
+            primitives_chunks.append(objects_slice)
+        inter_chunks.append(inter_slice)
+        inter_pos_chunks.append(inter_pos_slice)
+        k_d_chunks.append(k_d_chunk)
+        k_a_chunks.append(k_a_chunk)
+        a_chunks.append(fields_chunk)
+        delay_chunks.append(delay_chunk)
+        mask_chunks.append(mask_chunk)
+
+    if not inter_chunks:
+        a_all = jnp.zeros((num_tx, num_rx, 0), dtype=complex)
+        k_d = jnp.zeros((num_tx, num_rx, 0, 3), dtype=float)
+        k_a = jnp.zeros_like(k_d)
+        delay = jnp.zeros((num_tx, num_rx, 0), dtype=float)
+        primitives = (
+            jnp.zeros((num_tx, num_rx, 0, 0), dtype=int) if include_primitives else None
         )
-        # [num_tx num_rx num_paths max_num_interactions 3]
-        inter_pos = _pad_and_concat(
-            inter_pos,
-            inter_pos_slice,
-            fill_value=0.0,
+        inter = jnp.zeros((num_tx, num_rx, 0, 0), dtype=int)
+        inter_pos = jnp.zeros((num_tx, num_rx, 0, 0, 3), dtype=float)
+        mask = jnp.zeros((num_tx, num_rx, 0), dtype=bool)
+    else:
+        max_order = max(chunk.shape[3] for chunk in inter_chunks)
+
+        def _pad_4d(chunks: list[Any], fill_value: Any) -> Any:
+            """Pad a list of 4D+ chunks to ``max_order`` along axis 3 and concatenate.
+
+            Returns:
+                Concatenated array padded to ``max_order`` along axis 3.
+            """
+            padded = [
+                jnp.pad(
+                    c,
+                    (
+                        (0, 0),
+                        (0, 0),
+                        (0, 0),
+                        (0, max_order - c.shape[3]),
+                        *([(0, 0)] * (c.ndim - 4)),
+                    ),
+                    constant_values=fill_value,
+                )
+                if c.shape[3] < max_order
+                else c
+                for c in chunks
+            ]
+            return jnp.concatenate(padded, axis=2)
+
+        primitives = (
+            _pad_4d(primitives_chunks, InteractionType.NONE)
+            if include_primitives
+            else None
         )
-        # [num_tx num_rx num_paths 3]
-        k_d = jnp.concatenate((k_d, k_d_chunk), axis=-2)
-        k_a = jnp.concatenate((k_a, k_a_chunk), axis=-2)
-
-        a_all = jnp.concatenate((a_all, fields_chunk), axis=-1)
-
-        # [num_tx num_rx num_paths]
-        delay = jnp.concatenate((delay, delay_chunk), axis=-1)
-
-        # [num_tx num_rx num_paths]
-        mask = jnp.concatenate((mask, mask_chunk), axis=-1)
+        inter = _pad_4d(inter_chunks, InteractionType.NONE)
+        inter_pos = _pad_4d(inter_pos_chunks, 0.0)
+        k_d = jnp.concatenate(k_d_chunks, axis=-2)
+        k_a = jnp.concatenate(k_a_chunks, axis=-2)
+        a_all = jnp.concatenate(a_chunks, axis=-1)
+        delay = jnp.concatenate(delay_chunks, axis=-1)
+        mask = jnp.concatenate(mask_chunks, axis=-1)
 
     power = compute_received_power(a_all)
     phase = jnp.angle(a_all, deg=True)
@@ -588,6 +578,9 @@ def export(
     )
     aod_az = jnp.rad2deg(aod_az).squeeze(axis=-1)
     aod_el = jnp.rad2deg(aod_el).squeeze(axis=-1)
+    if not zenith:
+        aoa_el = 90.0 - aoa_el
+        aod_el = 90.0 - aod_el
 
     return DeepMIMO(
         power=power,
