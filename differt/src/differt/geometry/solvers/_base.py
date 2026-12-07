@@ -951,8 +951,9 @@ def _trace_path_candidates(
                 .reshape(
                     num_tx_vertices, num_rx_vertices, num_path_candidates, order, 2
                 )
-                .max(axis=-1, initial=0.0)
-            )  # Reduce on the two triangles (per quad)
+                .sum(axis=-1)
+                .clip(max=1.0)
+            )  # Smooth sum across the two triangles of each quad avoids a 0.5 seam valley
             inside_triangles = jnp.where(
                 active_for_triangle_check, inside_triangles, 1.0
             ).min(
@@ -1062,7 +1063,22 @@ def _trace_path_candidates(
             axis=-1
         )  # Reduce on 'order', ignoring placeholder/diffraction interactions
 
-    # 3.3 - Identify paths that are blocked by other objects
+    # 3.3 - Identify path segments that are too small (e.g., double-reflection inside an edge)
+
+    ray_lengths = jnp.sum(ray_directions * ray_directions, axis=-1)  # Squared norm
+
+    if smoothing_factor is not None:
+        too_small = smoothing_function(min_len - ray_lengths, smoothing_factor)
+        too_small = jnp.where(segment_active, too_small, 0.0).max(
+            axis=-1, initial=0.0
+        )  # Any genuine path segment being too small
+    else:
+        too_small = ray_lengths < min_len
+        too_small = (too_small & segment_active).any(
+            axis=-1
+        )  # Any genuine path segment being too small
+
+    # 3.4 - Identify paths that are blocked by other objects
 
     # [num_tx_vertices num_rx_vertices num_path_candidates]
     if smoothing_factor is not None:
@@ -1133,30 +1149,24 @@ def _trace_path_candidates(
         blocked = jnp.where(segment_active, blocked, 0.0).max(
             axis=-1, initial=0.0
         )  # Reduce on segments, ignoring non-genuine ones
-    else:  # Use faster implementation
+    else:  # Use faster Warp implementation, early-culling already-invalid candidates
+        prelim_valid = inside_triangles & valid_sides & ~too_small & is_finite
+        if active_rays is not None:
+            prelim_valid = prelim_valid & active_rays
+        ray_active = prelim_valid[..., None] & segment_active
+        culled_directions = jnp.where(
+            ray_active[..., None],
+            ray_directions,
+            jnp.zeros_like(ray_directions),
+        )
         blocked = mesh.ray_intersect_any_triangle(
             ray_origins,
-            ray_directions,
+            culled_directions,
             hit_tol=hit_tol,
         )
-        blocked = (blocked & segment_active).any(
+        blocked = (blocked & ray_active).any(
             axis=-1
-        )  # Reduce on segments, ignoring non-genuine ones
-
-    # 3.4 - Identify path segments that are too small (e.g., double-reflection inside an edge)
-
-    ray_lengths = jnp.sum(ray_directions * ray_directions, axis=-1)  # Squared norm
-
-    if smoothing_factor is not None:
-        too_small = smoothing_function(min_len - ray_lengths, smoothing_factor)
-        too_small = jnp.where(segment_active, too_small, 0.0).max(
-            axis=-1, initial=0.0
-        )  # Any genuine path segment being too small
-    else:
-        too_small = ray_lengths < min_len
-        too_small = (too_small & segment_active).any(
-            axis=-1
-        )  # Any genuine path segment being too small
+        )  # Reduce on segments, ignoring non-genuine and culled ones
 
     if smoothing_factor is not None:
         mask = jnp.stack(
@@ -1296,16 +1306,23 @@ def _generate_path_candidates_for_orders(
         raise ValueError(msg)
 
     max_order = order_list[-1]
+    has_positive_order = any(o > 0 for o in order_list)
+    shared_graph = (
+        solver._build_candidate_graph(scene, allowed_interactions)  # ruff: ignore[private-member-access]
+        if has_positive_order
+        else None
+    )
 
-    candidates_and_types = [
-        _pad_path_candidates(
-            *solver._generate_path_candidates_for_one_order(  # ruff: ignore[private-member-access]
-                scene, o, allowed_interactions
-            ),
-            max_order,
-        )
-        for o in order_list
-    ]
+    candidates_and_types = []
+    for o in order_list:
+        if o == 0:
+            cands = jnp.empty((1, 0), dtype=int)
+            itypes = jnp.empty((1, 0), dtype=jnp.int32)
+        else:
+            cands, itypes = solver._generate_path_candidates_for_one_order(  # ruff: ignore[private-member-access]
+                scene, o, allowed_interactions, graph_data=shared_graph
+            )
+        candidates_and_types.append(_pad_path_candidates(cands, itypes, max_order))
 
     return (
         jnp.concatenate([c for c, _ in candidates_and_types], axis=0),
