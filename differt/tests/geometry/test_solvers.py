@@ -1,11 +1,12 @@
 import time
 
+import chex
 import equinox as eqx
 import jax.numpy as jnp
 import pytest
 
 from differt.em import InteractionType, Scattering, SpecularReflection
-from differt.geometry import Mesh, Scene
+from differt.geometry import Mesh, Scene, fermat_path_on_linear_objects
 from differt.geometry.solvers import (
     ExhaustivePathTracer,
     HybridPathTracer,
@@ -764,3 +765,26 @@ class TestHybridPathTracer:
         diff_count = (itypes == InteractionType.DIFFRACTION).sum(axis=-1)
         assert jnp.all(diff_count <= 1)
         assert jnp.any(diff_count == 1)
+
+
+def test_fermat_scattering_matches_reflection() -> None:
+    tx = jnp.array([0.0, 0.0, 1.0])
+    rx = jnp.array([2.0, 0.0, 1.0])
+    origins = jnp.array([[0.0, 0.0, 0.0]])
+    plane_vectors = jnp.array([[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]])
+
+    pt_refl = fermat_path_on_linear_objects(
+        tx,
+        rx,
+        origins,
+        plane_vectors,
+        interaction_types=jnp.array([int(InteractionType.REFLECTION)]),
+    )
+    pt_scat = fermat_path_on_linear_objects(
+        tx,
+        rx,
+        origins,
+        plane_vectors,
+        interaction_types=jnp.array([int(InteractionType.SCATTERING)]),
+    )
+    chex.assert_trees_all_close(pt_scat, pt_refl, atol=1e-5)
