@@ -29,6 +29,7 @@ with one *slight* but **important** difference:
 
 - Optimized {meth}`Scene.from_mitsuba<differt.geometry.Scene.from_mitsuba>` to O(S) single-pass concatenation, batched {func}`min_distance_between_cells<differt.geometry.min_distance_between_cells>` to O(N) memory, and eliminated per-path host syncs in {meth}`TracedPaths.split_by_order<differt.geometry.TracedPaths.split_by_order>` (by <gh-user:jeertmans>, in <gh-pr:604>).
 - Decoupled the forward mirror-image scan in {func}`image_method<differt.geometry.image_method>` from receiver batch dimensions and removed redundant `num_rx` mirror broadcasts in path solvers (by <gh-user:jeertmans>, in <gh-pr:608>).
+- Batched transmitter and receiver visibility queries into a single Warp BVH build in {class}`HybridPathTracer<differt.geometry.solvers.HybridPathTracer>` (by <gh-user:jeertmans>, in <gh-pr:609>).
 
 (changelog-unreleased-fixed)=
 ### Fixed
