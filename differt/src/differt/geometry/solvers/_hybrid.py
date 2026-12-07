@@ -121,14 +121,15 @@ class HybridPathTracer(AbstractPathTracer):
         sites = build_interaction_sites(mesh, allowed_interactions)
         graph = CompleteGraph(sites.kind.shape[0])
 
-        triangles_visible_from_tx = mesh.triangles_visible_from_vertex(
-            tx_vertices,
+        # Batch TX and RX visibility into a single Warp BVH build/launch.
+        num_tx = tx_vertices.shape[0]
+        all_vertices = jnp.concatenate((tx_vertices, rx_vertices), axis=0)
+        all_visible = mesh.triangles_visible_from_vertex(
+            all_vertices,
             num_rays=self.num_rays,
-        ).any(axis=0)
-        triangles_visible_from_rx = mesh.triangles_visible_from_vertex(
-            rx_vertices,
-            num_rays=self.num_rays,
-        ).any(axis=0)
+        )
+        triangles_visible_from_tx = all_visible[:num_tx].any(axis=0)
+        triangles_visible_from_rx = all_visible[num_tx:].any(axis=0)
 
         is_diffraction = sites.kind == InteractionType.DIFFRACTION
         if mesh.assume_quads:
