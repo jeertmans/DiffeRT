@@ -429,64 +429,46 @@ class Material(eqx.Module):
                 aliases=aliases,
             )
 
+        ranges_hz = [
+            (prop[4][0] * 1e9, prop[4][1] * 1e9)
+            if prop[4] is not None
+            else (-jnp.inf, jnp.inf)
+            for prop in itu_properties
+        ]
+        lower_bounds_hz = jnp.array([r[0] for r in ranges_hz])
+        upper_bounds_hz = jnp.array([r[1] for r in ranges_hz])
+        widths_hz = upper_bounds_hz - lower_bounds_hz
+        a_arr = jnp.array([prop[0] for prop in itu_properties])
+        b_arr = jnp.array([prop[1] for prop in itu_properties])
+        c_arr = jnp.array([prop[2] for prop in itu_properties])
+        d_arr = jnp.array([prop[3] for prop in itu_properties])
+
+        @jax.jit
         def properties(
             frequency: Float[ArrayLike, " *batch"],
         ) -> tuple[Float[Array, " *batch"], Float[Array, " *batch"]]:
             f_hz = jnp.asarray(frequency)
-            batch = f_hz.shape
-            f_hz_flat = f_hz.ravel()
-            f_ghz_flat = f_hz_flat * 1e-9
-
-            ranges_hz = [
-                (prop[4][0] * 1e9, prop[4][1] * 1e9)
-                if prop[4] is not None
-                else (-jnp.inf, jnp.inf)
-                for prop in itu_properties
-            ]
-
-            lower_bounds_hz = jnp.array([r[0] for r in ranges_hz])
-            upper_bounds_hz = jnp.array([r[1] for r in ranges_hz])
-            widths_hz = upper_bounds_hz - lower_bounds_hz
+            f_ghz = f_hz * 1e-9
 
             # Generate masks for each frequency range (in Hz)
-            masks = (f_hz_flat[:, None] >= lower_bounds_hz[None, :]) & (
-                f_hz_flat[:, None] <= upper_bounds_hz[None, :]
+            masks = (f_hz[..., None] >= lower_bounds_hz) & (
+                f_hz[..., None] <= upper_bounds_hz
             )
 
-            # Some ranges overlap, e.g., a broad range with coarse coefficients
-            # and a narrower range with more specific coefficients. When several
-            # ranges match, prefer the narrowest (most specific) one.
-            i_outside = len(itu_properties)  # Fallback index
-            candidate_widths = jnp.where(masks, widths_hz[None, :], jnp.inf)
-            indices = jnp.where(
-                jnp.any(masks, axis=1),
-                jnp.argmin(candidate_widths, axis=1),
-                i_outside,
-            )
+            # When several ranges overlap, prefer the narrowest (most specific) one.
+            in_any = jnp.any(masks, axis=-1)
+            candidate_widths = jnp.where(masks, widths_hz, jnp.inf)
+            idx = jnp.argmin(candidate_widths, axis=-1)
 
-            branches = [
-                lambda f, a=prop[0], b=prop[1], c=prop[2], d=prop[3]: (
-                    a * (f**b),
-                    c * (f**d),
-                )
-                for prop in itu_properties
-            ]
-            branches.append(
-                lambda f: (
-                    -jnp.ones_like(f),
-                    -jnp.ones_like(f),
-                )
-            )
+            a_sel = jnp.take(a_arr, idx)
+            b_sel = jnp.take(b_arr, idx)
+            c_sel = jnp.take(c_arr, idx)
+            d_sel = jnp.take(d_arr, idx)
 
-            rel_perm, cond = jax.vmap(
-                lambda freq, idx: jax.lax.switch(
-                    idx,
-                    branches,
-                    freq,
-                ),
-            )(f_ghz_flat, indices)
-
-            return rel_perm.reshape(batch), cond.reshape(batch)
+            f_ghz_safe = jnp.where(in_any, f_ghz, jnp.ones_like(f_ghz))
+            rel_perm = jnp.where(in_any, a_sel * (f_ghz_safe**b_sel), -1.0)
+            cond = jnp.where(in_any, c_sel * (f_ghz_safe**d_sel), -1.0)
+            return rel_perm, cond
 
         return cls(
             name=name,
@@ -510,13 +492,28 @@ class MaterialsDict(dict[str, Material]):  # ruff: ignore[subclass-builtin]
         **kwargs: Material,
     ) -> None:
         super().__init__()
+        self._alias_to_primary: dict[str, str] = {}
         self.update(other, **kwargs)
+
+    def _register_aliases(self, primary: str, value: Material) -> None:
+        """Index ``value.aliases`` to ``primary`` in O(|aliases|)."""
+        if isinstance(value, Material):
+            for alias in value.aliases:
+                self._alias_to_primary[alias] = primary
+
+    def _unregister_aliases(self, primary: str) -> None:
+        """Remove cached aliases pointing to ``primary``."""
+        old = super().get(primary)
+        if isinstance(old, Material):
+            for alias in old.aliases:
+                if self._alias_to_primary.get(alias) == primary:
+                    self._alias_to_primary.pop(alias, None)
 
     def _resolve(self, key: Any) -> Any:
         """Return the primary key that ``key`` (a name or alias) maps to, or ``key`` unchanged if unknown."""
         if not isinstance(key, str) or super().__contains__(key):
             return key
-        return next((name for name, mat in self.items() if key in mat.aliases), key)
+        return self._alias_to_primary.get(key, key)
 
     def __missing__(self, key: str) -> Material:
         real_key = self._resolve(key)
@@ -528,16 +525,25 @@ class MaterialsDict(dict[str, Material]):  # ruff: ignore[subclass-builtin]
         return super().__contains__(self._resolve(key))
 
     def __delitem__(self, key: str) -> None:
-        super().__delitem__(self._resolve(key))
+        real_key = self._resolve(key)
+        self._unregister_aliases(real_key)
+        super().__delitem__(real_key)
 
     def __setitem__(self, key: str, value: Material) -> None:
         real_key = self._resolve(key)
         if super().__contains__(real_key):
-            super().__setitem__(real_key, value)
+            target_key = real_key
         elif isinstance(value, Material):
-            super().__setitem__(value.name, value)
+            target_key = value.name
         else:
-            super().__setitem__(key, value)
+            target_key = key
+        self._unregister_aliases(target_key)
+        super().__setitem__(target_key, value)
+        self._register_aliases(target_key, value)
+
+    def clear(self) -> None:
+        self._alias_to_primary.clear()
+        super().clear()
 
     def get(self, key: object, default: Any = None) -> Any:
         return super().get(self._resolve(key), default)
@@ -545,6 +551,7 @@ class MaterialsDict(dict[str, Material]):  # ruff: ignore[subclass-builtin]
     def pop(self, key: object, *default: Any) -> Any:
         real_key = self._resolve(key)
         if super().__contains__(real_key):
+            self._unregister_aliases(real_key)
             return super().pop(real_key)
         if default:
             return default[0]

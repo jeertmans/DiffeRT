@@ -29,6 +29,11 @@ with one *slight* but **important** difference:
 
 - Added `caustic_crossings` tracking to {class}`PathWavefront<differt.em.PathWavefront>` and exact Gouy phase shifts in {meth}`GeometricFieldSolver.compute_fields<differt.em.GeometricFieldSolver.compute_fields>` (by <gh-user:jeertmans>, in <gh-pr:614>).
 
+(changelog-unreleased-changed)=
+### Changed
+
+- Vectorized multi-range ITU material lookups under `jax.jit`, added an O(1) alias index to {class}`MaterialsDict<differt.em.MaterialsDict>`, shared precomputed ray/material/wavefront context in {class}`GeometricFieldSolver<differt.em.GeometricFieldSolver>`, and JIT-compiled {func}`compute_cir<differt.em.compute_cir>` (by <gh-user:jeertmans>, in <gh-pr:618>).
+
 (changelog-unreleased-fixed)=
 ### Fixed
 

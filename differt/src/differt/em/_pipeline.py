@@ -197,6 +197,7 @@ def compute_received_power(
     return jnp.where(is_pos, 10.0 * jnp.log10(safe_power), -jnp.inf)
 
 
+@jax.jit
 def compute_cir(
     paths: TracedPaths,
     fields: Complex[Array, "*batch"],

@@ -1,5 +1,4 @@
 import abc
-import functools
 from collections.abc import Mapping
 from typing import Any, ClassVar
 
@@ -19,10 +18,15 @@ from ._interaction_type import InteractionType
 from ._material import Material, materials
 from ._utd import diffraction_coefficients
 from ._utils import _spherical_basis, sp_directions, sp_rotation_matrix
-from ._wavefront import _ASTIGMATIC_TUPLE_LEN, WavefrontState, propagate_wavefront
+from ._wavefront import (
+    _ASTIGMATIC_TUPLE_LEN,
+    PathWavefront,
+    WavefrontState,
+    propagate_wavefront,
+)
 
-_SIN_BETA_ZERO_TOL = 1e-24
 _JONES_VECTOR_DIM = 2
+_SIN_BETA_ZERO_TOL = 1e-24
 
 
 def _diag_sandwich(
@@ -256,6 +260,15 @@ def _surface_interaction_geometry(
     mesh: Mesh,
     frequency: Float[Array, "*#batch"],
     radio_materials: Mapping[str, Material],
+    *,
+    mat_arrays: tuple[
+        Complex[Array, "*#batch num_materials"],
+        Float[Array, " num_materials"],
+        Bool[Array, "*#batch num_materials"],
+    ]
+    | None = None,
+    k: Float[Array, "*batch num_segments 3"] | None = None,
+    interaction_type: InteractionType | None = None,
 ) -> tuple[
     Float[Array, "*batch num_segments 3"],
     Float[Array, "*batch order 3"],
@@ -281,22 +294,27 @@ def _surface_interaction_geometry(
         msg = "Mesh must contain face materials to compute surface interactions."
         raise ValueError(msg)
 
-    n_complex, thickness, is_invalid_mat = _material_arrays(
-        mesh, radio_materials, frequency
+    n_complex, thickness, is_invalid_mat = (
+        _material_arrays(mesh, radio_materials, frequency)
+        if mat_arrays is None
+        else mat_arrays
     )
 
     obj_indices = jnp.clip(paths.objects[..., 1:-1], 0, max(mesh.num_triangles - 1, 0))
     mat_indices = jnp.take(mesh.face_materials, obj_indices, axis=0)
     obj_normals = jnp.take(mesh.normals, obj_indices, axis=0)
 
-    path_segments = jnp.diff(paths.vertices, axis=-2)
-    k, _ = normalize(path_segments, keepdims=True)
+    if k is None:
+        path_segments = jnp.diff(paths.vertices, axis=-2)
+        k, _ = normalize(path_segments, keepdims=True)
     k_in = k[..., :-1, :]
 
     n_r_val = _take_material_property(n_complex, mat_indices)
     invalid_val = _take_material_property(is_invalid_mat, mat_indices)
     active_bounces = _active_path_mask(paths)[..., None] & (
-        paths.interaction_types != InteractionType.NONE
+        paths.interaction_types == interaction_type
+        if interaction_type is not None
+        else paths.interaction_types != InteractionType.NONE
     )
     n_r_val = eqx.error_if(
         n_r_val,
@@ -342,6 +360,8 @@ def _reflection_matrix_core(
     cos_theta_i: Float[Array, "*batch order"],
     wavelength: Float[Array, "*#batch"],
     s_val: Float[Array, "*batch order"],
+    theta_hat: Float[Array, "*batch num_segments 3"] | None = None,
+    phi_hat: Float[Array, "*batch num_segments 3"] | None = None,
 ) -> Complex[Array, "*batch order 2 2"]:
     """
     Pure-array core of :meth:`GeometricFieldSolver.reflection_matrix`.
@@ -357,14 +377,11 @@ def _reflection_matrix_core(
         n_r_val, cos_theta_i, thickness_val, wavelength[..., None]
     )
 
-    # If the material also has a nonzero 'scattering_coefficient' (S),
-    # a fraction S^2 of the reflected power is diverted to diffuse
-    # scattering (see 'scattering_matrix'); reduce the specular
-    # amplitude accordingly to conserve energy between the two.
-    specular_factor = jnp.sqrt(1.0 - s_val**2)
+    specular_factor = jnp.sqrt(jnp.clip(1.0 - s_val**2, 0.0, 1.0))
     r_s, r_p = r_s * specular_factor, r_p * specular_factor
 
-    theta_hat, phi_hat = _spherical_basis(k)
+    if theta_hat is None or phi_hat is None:
+        theta_hat, phi_hat = _spherical_basis(k)
     theta_in, phi_in = theta_hat[..., :-1, :], phi_hat[..., :-1, :]
     theta_out, phi_out = theta_hat[..., 1:, :], phi_hat[..., 1:, :]
 
@@ -388,6 +405,8 @@ def _scattering_matrix_core(
     xpd_val: Float[Array, "*batch order"],
     f_s: Float[Array, "*batch order"],
     triangle_vertices: Float[Array, "*batch order 3 3"],
+    theta_hat: Float[Array, "*batch num_segments 3"] | None = None,
+    phi_hat: Float[Array, "*batch num_segments 3"] | None = None,
 ) -> Complex[Array, "*batch order 2 2"]:
     """
     Pure-array core of :meth:`GeometricFieldSolver.scattering_matrix`.
@@ -420,7 +439,8 @@ def _scattering_matrix_core(
     (e_i_s, e_i_p), _ = sp_directions(k_in, k_in, obj_normals)
     (e_r_s, e_r_p), _ = sp_directions(k_out, k_out, obj_normals)
 
-    theta_hat, phi_hat = _spherical_basis(k)
+    if theta_hat is None or phi_hat is None:
+        theta_hat, phi_hat = _spherical_basis(k)
     theta_in, phi_in = theta_hat[..., :-1, :], phi_hat[..., :-1, :]
     theta_out, phi_out = theta_hat[..., 1:, :], phi_hat[..., 1:, :]
 
@@ -454,6 +474,8 @@ def _transmission_matrix_core(
     thickness_val: Float[Array, "*batch order"],
     cos_theta_i: Float[Array, "*batch order"],
     wavelength: Float[Array, "*#batch"],
+    theta_hat: Float[Array, "*batch num_segments 3"] | None = None,
+    phi_hat: Float[Array, "*batch num_segments 3"] | None = None,
 ) -> Complex[Array, "*batch order 2 2"]:
     """
     Pure-array core of :meth:`GeometricFieldSolver.transmission_matrix`.
@@ -474,15 +496,14 @@ def _transmission_matrix_core(
     )
     thickness_val = jnp.maximum(thickness_val, 0.0)
 
-    # Transmission does not bend the ray: the "outgoing" direction is the
-    # incident one, so the local s/p basis is the same on both sides.
     (e_i_s, e_i_p), _ = sp_directions(k_in, k_in, obj_normals)
 
     _, (t_s, t_p) = slab_coefficients(
         n_r_val, cos_theta_i, thickness_val, wavelength[..., None]
     )
 
-    theta_hat, phi_hat = _spherical_basis(k)
+    if theta_hat is None or phi_hat is None:
+        theta_hat, phi_hat = _spherical_basis(k)
     theta_in, phi_in = theta_hat[..., :-1, :], phi_hat[..., :-1, :]
 
     in_rot = sp_rotation_matrix(theta_in, phi_in, e_i_s, e_i_p)
@@ -509,6 +530,11 @@ def _diffraction_matrix_core(
     ]
     | WavefrontState
     | None,
+    k: Float[Array, "*batch num_segments 3"] | None = None,
+    s: Float[Array, "*batch num_segments 1"] | None = None,
+    theta_hat: Float[Array, "*batch num_segments 3"] | None = None,
+    phi_hat_sph: Float[Array, "*batch num_segments 3"] | None = None,
+    pw: PathWavefront | None = None,
 ) -> Complex[Array, "*batch order 2 2"]:
     """
     Pure-array core of :meth:`GeometricFieldSolver.diffraction_matrix`.
@@ -517,12 +543,10 @@ def _diffraction_matrix_core(
         One transition matrix per bounce.
     """
     n0_he, nn_he, e_hat_he, primn_he = mesh._wedge_static_geometry()  # ruff: ignore[private-member-access]
+    wedge_angles_he = mesh.wedge_angles
 
-    # For a DIFFRACTION bounce, 'objects' holds a flat half-edge index
-    # '3 * triangle_index + local_edge_index' (0, 1, or 2), rather than
-    # a plain triangle index as for REFLECTION/TRANSMISSION.
-    max_half_edge = max(3 * mesh.num_triangles - 1, 0)
-    half_edge_idx = jnp.clip(paths.objects[..., 1:-1], 0, max_half_edge)
+    max_he = max(3 * mesh.num_triangles - 1, 0)
+    half_edge_idx = jnp.clip(paths.objects[..., 1:-1], 0, max_he)
     prim0_idx, local_edge_idx = (
         half_edge_idx // 3,
         half_edge_idx % 3,
@@ -533,10 +557,11 @@ def _diffraction_matrix_core(
     e_hat = e_hat_he[prim0_idx, local_edge_idx]
     prim0 = prim0_idx
     primn = primn_he[prim0_idx, local_edge_idx]
-    wedge_n = mesh.wedge_angles[prim0_idx, local_edge_idx]
+    wedge_n = wedge_angles_he[prim0_idx, local_edge_idx]
 
-    path_segments = jnp.diff(paths.vertices, axis=-2)
-    k, s = normalize(path_segments, keepdims=True)
+    if k is None or s is None:
+        path_segments = jnp.diff(paths.vertices, axis=-2)
+        k, s = normalize(path_segments, keepdims=True)
     k_in = k[..., :-1, :]
     k_out = k[..., 1:, :]
     s_seg = s[..., 0]
@@ -551,12 +576,6 @@ def _diffraction_matrix_core(
 
     t0_hat, _ = normalize(jnp.cross(n0, e_hat))
 
-    # Non-diffracting (e.g., REFLECTION/TRANSMISSION) bounces still flow
-    # through this method (their result is discarded later, based on
-    # 'interaction_types'), but may hit degenerate geometry (e.g., a ray
-    # parallel to a placeholder edge); clip all inverse-trigonometric
-    # inputs to avoid ever producing a NaN, which would otherwise poison
-    # the 'jnp.where'-based combination in 'transition_matrices'.
     ki_dot_e = jnp.sum(k_in * e_hat, axis=-1, keepdims=True)
     ki_proj, _ = normalize(k_in - ki_dot_e * e_hat)
     ko_dot_e = jnp.sum(k_out * e_hat, axis=-1, keepdims=True)
@@ -595,7 +614,8 @@ def _diffraction_matrix_core(
         running_s = jnp.where(resets_j, s_seg[..., j], running_s + s_seg[..., j])
     s_after_arr = jnp.stack(s_after_list, axis=-1)
 
-    pw = propagate_wavefront(paths, mesh, resolved_tx_wf)
+    if pw is None:
+        pw = propagate_wavefront(paths, mesh, resolved_tx_wf)
     rho_1_i = pw.incident_radii[..., 0]
     rho_2_i = pw.incident_radii[..., 1]
     rho_e_i = pw.incident_radii[..., 2]
@@ -650,7 +670,8 @@ def _diffraction_matrix_core(
     phi_hat_d = -phi_hat_d
     tau_hat_d, _ = normalize(jnp.cross(phi_hat_d, k_out))
 
-    theta_hat, phi_hat_sph = _spherical_basis(k)
+    if theta_hat is None or phi_hat_sph is None:
+        theta_hat, phi_hat_sph = _spherical_basis(k)
     theta_in, phi_in = theta_hat[..., :-1, :], phi_hat_sph[..., :-1, :]
     theta_out, phi_out = theta_hat[..., 1:, :], phi_hat_sph[..., 1:, :]
 
@@ -961,7 +982,13 @@ class GeometricFieldSolver(AbstractFieldSolver):
             wavelength,
             _obj_indices,
             mat_indices,
-        ) = _surface_interaction_geometry(paths, mesh, frequency, self._radio_materials)
+        ) = _surface_interaction_geometry(
+            paths,
+            mesh,
+            frequency,
+            self._radio_materials,
+            interaction_type=InteractionType.REFLECTION,
+        )
 
         # If the material also has a nonzero 'scattering_coefficient' (S),
         # a fraction S^2 of the reflected power is diverted to diffuse
@@ -1119,7 +1146,13 @@ class GeometricFieldSolver(AbstractFieldSolver):
             wavelength,
             obj_indices,
             mat_indices,
-        ) = _surface_interaction_geometry(paths, mesh, frequency, self._radio_materials)
+        ) = _surface_interaction_geometry(
+            paths,
+            mesh,
+            frequency,
+            self._radio_materials,
+            interaction_type=InteractionType.SCATTERING,
+        )
         k_out = k[..., 1:, :]
 
         scattering_coefficient, xpd_coefficient = _scattering_properties(
@@ -1184,7 +1217,13 @@ class GeometricFieldSolver(AbstractFieldSolver):
         """
         frequency = jnp.asarray(frequency)
         k, k_in, obj_normals, n_r_val, thickness_val, cos_theta_i, wavelength, _, _ = (
-            _surface_interaction_geometry(paths, mesh, frequency, self._radio_materials)
+            _surface_interaction_geometry(
+                paths,
+                mesh,
+                frequency,
+                self._radio_materials,
+                interaction_type=InteractionType.TRANSMISSION,
+            )
         )
 
         return _transmission_matrix_core(
@@ -1215,6 +1254,260 @@ class GeometricFieldSolver(AbstractFieldSolver):
         msg = "RIS matrix computation is not implemented yet. Override 'ris_matrix' in a subclass."
         raise NotImplementedError(msg)
 
+    def _transition_matrices_with_context(
+        self,
+        paths: TracedPaths,
+        mesh: Mesh,
+        frequency: Float[Array, "*#batch"],
+        *,
+        k: Float[Array, "*batch num_segments 3"] | None = None,
+        s: Float[Array, "*batch num_segments 1"] | None = None,
+        theta_hat: Float[Array, "*batch num_segments 3"] | None = None,
+        phi_hat: Float[Array, "*batch num_segments 3"] | None = None,
+        pw: PathWavefront | None = None,
+        resolved_tx_wf: Any = None,
+        has_resolved_wf: bool = False,
+    ) -> Complex[Array, "*batch order 2 2"]:
+        """Compute per-bounce transition matrices reusing precomputed ray geometry and materials.
+
+        Returns:
+            Per-bounce 2x2 Jones transition matrices.
+        """
+        interaction_types = paths.interaction_types
+        custom = self.interaction_matrices or {}
+        hooks: dict[InteractionType | int, Any] = {
+            InteractionType.REFLECTION: self.reflection_matrix,
+            InteractionType.DIFFRACTION: self.diffraction_matrix,
+            InteractionType.SCATTERING: self.scattering_matrix,
+            InteractionType.TRANSMISSION: self.transmission_matrix,
+            InteractionType.RIS: self.ris_matrix,
+        }
+        supported = self.supported_interaction_types
+        if custom:
+            hooks.update(custom)
+            supported = supported | frozenset(custom.keys())
+
+        dtype = jnp.result_type(paths.vertices, frequency)
+        cdtype = jnp.complex128 if dtype == jnp.float64 else jnp.complex64
+        batch = jnp.broadcast_shapes(interaction_types.shape[:-1], frequency.shape)
+        mat = jnp.broadcast_to(
+            jnp.eye(2, dtype=cdtype), (*batch, interaction_types.shape[-1], 2, 2)
+        )
+        covered = jnp.zeros(interaction_types.shape, dtype=bool)
+
+        cls = type(self)
+        default_builtins = {
+            InteractionType.REFLECTION: (
+                InteractionType.REFLECTION not in custom
+                and cls.reflection_matrix is GeometricFieldSolver.reflection_matrix
+            ),
+            InteractionType.DIFFRACTION: (
+                InteractionType.DIFFRACTION not in custom
+                and cls.diffraction_matrix is GeometricFieldSolver.diffraction_matrix
+            ),
+            InteractionType.SCATTERING: (
+                InteractionType.SCATTERING not in custom
+                and cls.scattering_matrix is GeometricFieldSolver.scattering_matrix
+            ),
+            InteractionType.TRANSMISSION: (
+                InteractionType.TRANSMISSION not in custom
+                and cls.transmission_matrix is GeometricFieldSolver.transmission_matrix
+            ),
+        }
+        active_supported = supported
+
+        uses_any_default = any(
+            default_builtins.get(it, False) for it in active_supported
+        )
+
+        mat_arrays = None
+        scat_props = None
+        if uses_any_default and mesh.face_materials is not None and mesh.material_names:
+            mat_arrays = _material_arrays(mesh, self._radio_materials, frequency)
+            if (
+                InteractionType.REFLECTION in active_supported
+                and default_builtins[InteractionType.REFLECTION]
+            ) or (
+                InteractionType.SCATTERING in active_supported
+                and default_builtins[InteractionType.SCATTERING]
+            ):
+                scat_props = _scattering_properties(mesh, self._radio_materials)
+            if k is None or s is None:
+                path_segments = jnp.diff(paths.vertices, axis=-2)
+                k, s = normalize(path_segments, keepdims=True)
+            if theta_hat is None or phi_hat is None:
+                theta_hat, phi_hat = _spherical_basis(k)
+
+        for interaction_type in active_supported:
+            if (
+                mat_arrays is not None
+                and k is not None
+                and s is not None
+                and theta_hat is not None
+                and phi_hat is not None
+                and default_builtins.get(interaction_type)
+            ):
+                if (
+                    interaction_type == InteractionType.REFLECTION
+                    and scat_props is not None
+                ):
+                    (
+                        _,
+                        k_in,
+                        obj_normals,
+                        n_r_val,
+                        thickness_val,
+                        cos_theta_i,
+                        wavelength,
+                        _,
+                        mat_indices,
+                    ) = _surface_interaction_geometry(
+                        paths,
+                        mesh,
+                        frequency,
+                        self._radio_materials,
+                        mat_arrays=mat_arrays,
+                        k=k,
+                        interaction_type=InteractionType.REFLECTION,
+                    )
+                    s_val = _take_material_property(scat_props[0], mat_indices)
+                    type_mat = _reflection_matrix_core(
+                        k,
+                        k_in,
+                        obj_normals,
+                        n_r_val,
+                        thickness_val,
+                        cos_theta_i,
+                        wavelength,
+                        s_val,
+                        theta_hat=theta_hat,
+                        phi_hat=phi_hat,
+                    )
+                elif (
+                    interaction_type == InteractionType.SCATTERING
+                    and scat_props is not None
+                ):
+                    (
+                        _,
+                        k_in,
+                        obj_normals,
+                        n_r_val,
+                        thickness_val,
+                        cos_theta_i,
+                        wavelength,
+                        obj_indices,
+                        mat_indices,
+                    ) = _surface_interaction_geometry(
+                        paths,
+                        mesh,
+                        frequency,
+                        self._radio_materials,
+                        mat_arrays=mat_arrays,
+                        k=k,
+                        interaction_type=InteractionType.SCATTERING,
+                    )
+                    k_out = k[..., 1:, :]
+                    s_val = _take_material_property(scat_props[0], mat_indices)
+                    xpd_val = _take_material_property(scat_props[1], mat_indices)
+                    f_s = _scattering_pattern_values(
+                        mesh,
+                        self._radio_materials,
+                        k_in,
+                        k_out,
+                        obj_normals,
+                        mat_indices,
+                    )
+                    triangle_vertices = jnp.take(
+                        mesh.triangle_vertices, obj_indices, axis=0
+                    )
+                    type_mat = _scattering_matrix_core(
+                        k,
+                        k_in,
+                        k_out,
+                        obj_normals,
+                        n_r_val,
+                        thickness_val,
+                        cos_theta_i,
+                        wavelength,
+                        s_val,
+                        xpd_val,
+                        f_s,
+                        triangle_vertices,
+                        theta_hat=theta_hat,
+                        phi_hat=phi_hat,
+                    )
+                elif interaction_type == InteractionType.TRANSMISSION:
+                    (
+                        _,
+                        k_in,
+                        obj_normals,
+                        n_r_val,
+                        thickness_val,
+                        cos_theta_i,
+                        wavelength,
+                        _,
+                        _,
+                    ) = _surface_interaction_geometry(
+                        paths,
+                        mesh,
+                        frequency,
+                        self._radio_materials,
+                        mat_arrays=mat_arrays,
+                        k=k,
+                        interaction_type=InteractionType.TRANSMISSION,
+                    )
+                    type_mat = _transmission_matrix_core(
+                        paths,
+                        k,
+                        k_in,
+                        obj_normals,
+                        n_r_val,
+                        thickness_val,
+                        cos_theta_i,
+                        wavelength,
+                        theta_hat=theta_hat,
+                        phi_hat=phi_hat,
+                    )
+                else:
+                    # InteractionType.DIFFRACTION
+                    wf = (
+                        resolved_tx_wf
+                        if has_resolved_wf
+                        else self._resolve_tx_wavefront_radii(paths)
+                    )
+                    type_mat = _diffraction_matrix_core(
+                        paths,
+                        mesh,
+                        frequency,
+                        mat_arrays[0],
+                        mat_arrays[1],
+                        mat_arrays[2],
+                        wf,
+                        k=k,
+                        s=s,
+                        theta_hat=theta_hat,
+                        phi_hat_sph=phi_hat,
+                        pw=pw,
+                    )
+            else:
+                type_mat = hooks[interaction_type](paths, mesh, frequency)
+
+            is_type = interaction_types == interaction_type
+            mat = jnp.where(is_type[..., None, None], type_mat, mat)
+            covered = covered | is_type
+
+        is_padding = interaction_types == InteractionType.NONE
+        unsupported = covered | is_padding
+        return eqx.error_if(
+            mat,
+            ~jnp.all(unsupported),
+            "TracedPaths contains an interaction type that this GeometricFieldSolver "
+            "does not support (i.e., not listed in 'supported_interaction_types' or "
+            "'interaction_matrices'). Override the matching '*_matrix' method, add "
+            "the corresponding InteractionType to 'supported_interaction_types' in a "
+            "subclass, or provide it via 'interaction_matrices'.",
+        )
+
     def transition_matrices(
         self,
         paths: TracedPaths,
@@ -1238,42 +1531,8 @@ class GeometricFieldSolver(AbstractFieldSolver):
         Returns:
             One transition matrix per bounce.
         """
-        interaction_types = paths.interaction_types
-        hooks: dict[InteractionType | int, Any] = {
-            InteractionType.REFLECTION: self.reflection_matrix,
-            InteractionType.DIFFRACTION: self.diffraction_matrix,
-            InteractionType.SCATTERING: self.scattering_matrix,
-            InteractionType.TRANSMISSION: self.transmission_matrix,
-            InteractionType.RIS: self.ris_matrix,
-        }
-        supported = self.supported_interaction_types
-        if self.interaction_matrices is not None:
-            hooks.update(self.interaction_matrices)
-            supported = supported | frozenset(self.interaction_matrices.keys())
-
-        dtype = jnp.result_type(paths.vertices)
-        cdtype = jnp.complex128 if dtype == jnp.float64 else jnp.complex64
-        mat = jnp.broadcast_to(
-            jnp.eye(2, dtype=cdtype), (*interaction_types.shape, 2, 2)
-        )
-        covered = jnp.zeros(interaction_types.shape, dtype=bool)
-
-        for interaction_type in supported:
-            type_mat = hooks[interaction_type](paths, mesh, frequency)
-            is_type = interaction_types == interaction_type
-            mat = jnp.where(is_type[..., None, None], type_mat, mat)
-            covered = covered | is_type
-
-        is_padding = interaction_types == InteractionType.NONE
-        unsupported = covered | is_padding
-        return eqx.error_if(
-            mat,
-            ~jnp.all(unsupported),
-            "TracedPaths contains an interaction type that this GeometricFieldSolver "
-            "does not support (i.e., not listed in 'supported_interaction_types' or "
-            "'interaction_matrices'). Override the matching '*_matrix' method, add "
-            "the corresponding InteractionType to 'supported_interaction_types' in a "
-            "subclass, or provide it via 'interaction_matrices'.",
+        return self._transition_matrices_with_context(
+            paths, mesh, jnp.asarray(frequency)
         )
 
     def compute_fields(
@@ -1316,6 +1575,8 @@ class GeometricFieldSolver(AbstractFieldSolver):
 
         frequency = jnp.asarray(frequency)
         wavelength = c / frequency
+        dtype = jnp.result_type(paths.vertices, frequency)
+        cdtype = jnp.complex128 if dtype == jnp.float64 else jnp.complex64
 
         path_segments = jnp.diff(paths.vertices, axis=-2)
         k, s = normalize(path_segments, keepdims=True)
@@ -1324,9 +1585,6 @@ class GeometricFieldSolver(AbstractFieldSolver):
 
         theta_hat_0 = theta_hat_arr[..., 0, :]
         phi_hat_0 = phi_hat_arr[..., 0, :]
-
-        dtype = jnp.result_type(paths.vertices, jnp.float32)
-        cdtype = jnp.complex128 if dtype == jnp.float64 else jnp.complex64
 
         if hasattr(tx_polarization, "fields"):
             r_hat = k[..., 0, :]
@@ -1367,7 +1625,12 @@ class GeometricFieldSolver(AbstractFieldSolver):
                 p_dot_phi = jnp.sum(p * phi_hat_0, axis=-1)
                 e_field = jnp.stack([p_dot_theta, p_dot_phi], axis=-1)
 
-        e_field_vec = e_field[..., None]
+        effective_wf = (
+            wavefront_radii
+            if wavefront_radii is not None
+            else self._resolve_tx_wavefront_radii(paths)
+        )
+        pw = propagate_wavefront(paths, mesh, effective_wf)
 
         solver = (
             eqx.tree_at(lambda s: s.tx_wavefront_radii, self, wavefront_radii)
@@ -1376,11 +1639,34 @@ class GeometricFieldSolver(AbstractFieldSolver):
         )
 
         if paths.order > 0:
-            j_mat = solver.transition_matrices(paths, mesh, frequency)
+            if type(
+                solver
+            ).transition_matrices is GeometricFieldSolver.transition_matrices and (
+                wavefront_radii is None
+                or type(self).diffraction_matrix
+                is GeometricFieldSolver.diffraction_matrix
+            ):
+                j_mat = self._transition_matrices_with_context(
+                    paths,
+                    mesh,
+                    frequency,
+                    k=k,
+                    s=s,
+                    theta_hat=theta_hat_arr,
+                    phi_hat=phi_hat_arr,
+                    pw=pw,
+                    resolved_tx_wf=effective_wf,
+                    has_resolved_wf=True,
+                )
+            else:
+                j_mat = solver.transition_matrices(paths, mesh, frequency)
 
-            j_list = [j_mat[..., j, :, :] for j in range(paths.order)]
-            j_total = functools.reduce(lambda x, y: jnp.matmul(y, x), j_list)
-            e_field_vec = jnp.matmul(j_total, e_field_vec)
+            # Broadcast e_field against any frequency batch dimensions carried by j_mat
+            # and apply each 2x2 transition matrix directly to the 2x1 field vector.
+            batch_out = jnp.broadcast_shapes(j_mat.shape[:-3], e_field.shape[:-1])
+            e_field_vec = jnp.broadcast_to(e_field, (*batch_out, 2))[..., None]
+            for j in range(paths.order):
+                e_field_vec = jnp.matmul(j_mat[..., j, :, :], e_field_vec)
             e_field = e_field_vec[..., 0]
 
         theta_hat_last = theta_hat_arr[..., -1, :]
@@ -1433,12 +1719,6 @@ class GeometricFieldSolver(AbstractFieldSolver):
         a_r = jnp.sum(jnp.conj(u) * e_field, axis=-1)
 
         s_tot = s.sum(axis=-2)[..., 0]
-        effective_wf = (
-            wavefront_radii
-            if wavefront_radii is not None
-            else self._resolve_tx_wavefront_radii(paths)
-        )
-        pw = propagate_wavefront(paths, mesh, effective_wf)
         if type(solver).spreading_factor is GeometricFieldSolver.spreading_factor:
             spreading_factor = pw.spreading_factor
         else:
@@ -1447,7 +1727,6 @@ class GeometricFieldSolver(AbstractFieldSolver):
             )
 
         # Apply Gouy phase advance (+pi/2 per caustic crossing under e^{+jwt}).
-        cdtype = jnp.result_type(a_r, jnp.complex64)
         gouy_table = jnp.array([1.0 + 0j, 1j, -1.0 + 0j, -1j], dtype=cdtype)
         gouy_phase = gouy_table[pw.caustic_crossings & 3]
 
