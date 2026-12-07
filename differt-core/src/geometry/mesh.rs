@@ -57,23 +57,98 @@ impl ply::PropertyAccess for PlyVertex {
     }
 }
 
+/// Zero-sized sink used to consume unsupported PLY elements without allocating
+/// memory so the underlying stream stays synchronized.
+struct PlyIgnore;
+
+impl ply::PropertyAccess for PlyIgnore {
+    fn new() -> Self {
+        Self
+    }
+    fn set_property(&mut self, _key: String, _property: ply::Property) {}
+}
+
 struct PlyFace {
-    pub vertex_indices: Vec<usize>,
+    inline: [usize; 4],
+    len: usize,
+    extra: Vec<usize>,
+    invalid_index: bool,
+}
+
+impl PlyFace {
+    #[inline]
+    fn push_index(&mut self, idx: usize) {
+        if self.len < 4 {
+            self.inline[self.len] = idx;
+        } else {
+            self.extra.push(idx);
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> usize {
+        if i < 4 {
+            self.inline[i]
+        } else {
+            self.extra[i - 4]
+        }
+    }
+
+    #[inline]
+    fn load_unsigned<T: Copy + Into<usize>>(&mut self, vec: &[T]) {
+        self.len = 0;
+        self.extra.clear();
+        for &x in vec {
+            self.push_index(x.into());
+        }
+    }
+
+    #[inline]
+    fn load_signed<T: Copy>(&mut self, vec: &[T], to_usize: fn(T) -> Option<usize>) {
+        self.len = 0;
+        self.extra.clear();
+        for &x in vec {
+            match to_usize(x) {
+                Some(idx) => self.push_index(idx),
+                None => self.invalid_index = true,
+            }
+        }
+    }
 }
 
 impl ply::PropertyAccess for PlyFace {
     fn new() -> Self {
         Self {
-            vertex_indices: Vec::new(),
+            inline: [0; 4],
+            len: 0,
+            extra: Vec::new(),
+            invalid_index: false,
         }
     }
     fn set_property(&mut self, key: String, property: ply::Property) {
         match (key.as_ref(), property) {
             ("vertex_indices" | "vertex_index", ply::Property::ListUInt(vec)) => {
-                self.vertex_indices = vec.iter().map(|&x| x as _).collect()
+                self.len = 0;
+                self.extra.clear();
+                for &x in &vec {
+                    self.push_index(x as usize);
+                }
             },
             ("vertex_indices" | "vertex_index", ply::Property::ListInt(vec)) => {
-                self.vertex_indices = vec.iter().map(|&x| x as _).collect()
+                self.load_signed(&vec, |x| usize::try_from(x).ok());
+            },
+            ("vertex_indices" | "vertex_index", ply::Property::ListUShort(vec)) => {
+                self.load_unsigned(&vec);
+            },
+            ("vertex_indices" | "vertex_index", ply::Property::ListShort(vec)) => {
+                self.load_signed(&vec, |x| usize::try_from(x).ok());
+            },
+            ("vertex_indices" | "vertex_index", ply::Property::ListUChar(vec)) => {
+                self.load_unsigned(&vec);
+            },
+            ("vertex_indices" | "vertex_index", ply::Property::ListChar(vec)) => {
+                self.load_signed(&vec, |x| usize::try_from(x).ok());
             },
             (k, property) => {
                 log::info!("face: unexpected key/value combination: {k}/{property:?}")
@@ -356,6 +431,7 @@ impl Mesh {
 
         let vertex_parser = parser::Parser::<PlyVertex>::new();
         let face_parser = parser::Parser::<PlyFace>::new();
+        let ignore_parser = parser::Parser::<PlyIgnore>::new();
 
         let header = vertex_parser.read_header(&mut input).map_err(|err| {
             PyValueError::new_err(format!(
@@ -370,6 +446,7 @@ impl Mesh {
         for (_, element) in &header.elements {
             match element.name.as_ref() {
                 "vertex" => {
+                    vertices.reserve(element.count);
                     vertices.extend(
                         vertex_parser
                             .read_payload_for_element(&mut input, element, &header)
@@ -385,29 +462,55 @@ impl Mesh {
                     );
                 },
                 "face" => {
-                    triangles.extend(
-                        face_parser
-                            .read_payload_for_element(&mut input, element, &header)
-                            .map_err(|err| {
-                                PyValueError::new_err(format!(
-                                    "An error occurred while reading the face elements of PLY \
-                                     file {file:#?}: {}",
-                                    err
-                                ))
-                            })?
-                            .into_iter()
-                            .filter_map(|face| {
-                                if face.vertex_indices.len() == 3 {
-                                    let indices = face.vertex_indices;
-                                    Some([indices[0], indices[1], indices[2]])
-                                } else {
-                                    log::info!("Skipping a face because it is not a triangle.");
-                                    None
-                                }
-                            }),
-                    );
+                    let faces = face_parser
+                        .read_payload_for_element(&mut input, element, &header)
+                        .map_err(|err| {
+                            PyValueError::new_err(format!(
+                                "An error occurred while reading the face elements of PLY file \
+                                 {file:#?}: {}",
+                                err
+                            ))
+                        })?;
+                    triangles.reserve(faces.len());
+                    for face in faces {
+                        if face.invalid_index {
+                            return Err(PyValueError::new_err(format!(
+                                "PLY file {file:#?} contains a negative vertex index"
+                            )));
+                        }
+                        if face.len >= 3 {
+                            let v0 = face.get(0);
+                            for i in 1..(face.len - 1) {
+                                triangles.push([v0, face.get(i), face.get(i + 1)]);
+                            }
+                        } else {
+                            log::info!("Skipping a face because it has fewer than 3 vertices.");
+                        }
+                    }
                 },
-                name => log::info!("Unexpected element: {name}, skipping."),
+                name => {
+                    log::info!("Unexpected element: {name}, skipping.");
+                    // Consume the element payload to keep the stream synchronized.
+                    let _ = ignore_parser
+                        .read_payload_for_element(&mut input, element, &header)
+                        .map_err(|err| {
+                            PyValueError::new_err(format!(
+                                "An error occurred while skipping unexpected element '{name}' in \
+                                 PLY file {file:#?}: {}",
+                                err
+                            ))
+                        })?;
+                },
+            }
+        }
+
+        let num_vertices = vertices.len();
+        for &[v0, v1, v2] in &triangles {
+            if v0 >= num_vertices || v1 >= num_vertices || v2 >= num_vertices {
+                return Err(PyValueError::new_err(format!(
+                    "PLY file {file:#?} contains out-of-bounds triangle vertex index ([{v0}, \
+                     {v1}, {v2}] for {num_vertices} vertices)"
+                )));
             }
         }
 
