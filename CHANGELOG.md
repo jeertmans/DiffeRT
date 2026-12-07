@@ -28,6 +28,7 @@ with one *slight* but **important** difference:
 ### Fixed
 
 - Fixed OBJ homogeneous vertex scaling, polygon-to-triangle material offset alignment, deterministic `.mtl` ordering, and `Mesh::append` invariants in `differt_core.geometry.Mesh` (by <gh-user:jeertmans>, in <gh-pr:593>).
+- Fixed PLY stream desynchronization on unexpected elements, added signed/unsigned integer index list support, and added negative/out-of-bounds vertex index checks in `differt_core.geometry.Mesh.load_ply` (by <gh-user:jeertmans>, in <gh-pr:594>).
 
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)

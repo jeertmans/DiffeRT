@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from differt_core.geometry import Mesh, Scene
 
@@ -112,3 +113,33 @@ class TestScene:
         assert mesh.material_names == ["a_mat", "z_mat"]
         assert mesh.face_materials is not None
         np.testing.assert_equal(mesh.face_materials, [1])
+
+    def test_ply_unexpected_element_and_ushort_indices(self, tmp_path: Path) -> None:
+        ply_file = tmp_path / "test.ply"
+        ply_file.write_text(
+            "ply\n"
+            "format ascii 1.0\n"
+            "element vertex 3\n"
+            "property float x\nproperty float y\nproperty float z\n"
+            "element edge 1\n"
+            "property int vertex1\nproperty int vertex2\n"
+            "element face 1\n"
+            "property list uchar ushort vertex_indices\n"
+            "end_header\n"
+            "0 0 0\n1 0 0\n0 1 0\n"
+            "0 1\n"
+            "3 0 1 2\n"
+        )
+        mesh = Mesh.load_ply(ply_file)
+        assert mesh.triangles.shape == (1, 3)
+        np.testing.assert_equal(mesh.triangles[0], [0, 1, 2])
+
+        bad_ply = tmp_path / "bad.ply"
+        bad_ply.write_text(
+            "ply\nformat ascii 1.0\n"
+            "element vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
+            "element face 1\nproperty list uchar int vertex_indices\n"
+            "end_header\n0 0 0\n1 0 0\n0 1 0\n3 0 -1 2\n"
+        )
+        with pytest.raises(ValueError, match="negative vertex index"):
+            _ = Mesh.load_ply(bad_ply)
