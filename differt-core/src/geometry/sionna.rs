@@ -2,10 +2,16 @@ use std::{
     fs::File,
     io::BufReader,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use indexmap::IndexMap;
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyType};
+use nalgebra::{Matrix4, Unit, Vector3};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyDict, PyType},
+};
 use serde::{Deserialize, de};
 
 /// A scene as loaded from a Sionna-compatible XML file.
@@ -19,13 +25,12 @@ use serde::{Deserialize, de};
 /// Warning:
 ///     We are still open to better ways to parse those XML files,
 ///     please reach out us if you would like to help!
-#[pyclass(get_all)]
-#[derive(Clone, Debug, Deserialize)]
+#[pyclass]
+#[derive(Debug, Default)]
 pub(crate) struct SionnaScene {
     /// dict[str, Material]: A mapping between material IDs and actual materials.
     ///
     /// Currently, only BSDF materials are used.
-    #[serde(rename = "bsdf", deserialize_with = "deserialize_materials")]
     pub(crate) materials: IndexMap<String, Material>,
     /// dict[str, Shape]: A mapping between shape IDs and actual shapes.
     ///
@@ -33,58 +38,107 @@ pub(crate) struct SionnaScene {
     ///
     /// Also, any face normals attribute is ignored, as normals are
     /// recomputed using JAX arrays in the :mod:`differt` module.
-    #[serde(rename = "shape", deserialize_with = "deserialize_shapes")]
     pub(crate) shapes: IndexMap<String, Shape>,
+    pub(crate) cached_materials: OnceLock<Py<PyDict>>,
+    pub(crate) cached_shapes: OnceLock<Py<PyDict>>,
 }
 
-fn deserialize_materials<'de, D>(deserializer: D) -> Result<IndexMap<String, Material>, D::Error>
-where
-    D: de::Deserializer<'de>,
-{
-    Vec::<Material>::deserialize(deserializer).map(|v| {
-        let mut map = IndexMap::with_capacity(v.len());
+impl Clone for SionnaScene {
+    fn clone(&self) -> Self {
+        Self {
+            materials: self.materials.clone(),
+            shapes: self.shapes.clone(),
+            cached_materials: OnceLock::new(),
+            cached_shapes: OnceLock::new(),
+        }
+    }
+}
 
-        for material in v {
-            if let Some(material) = map.insert(material.id.clone(), material) {
-                log::warn!(
-                    "duplicate material ID, the latter was removed '{:?}'",
-                    material
-                );
+impl<'de> Deserialize<'de> for SionnaScene {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        struct SceneVisitor;
+
+        impl<'de> de::Visitor<'de> for SceneVisitor {
+            type Value = SionnaScene;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Sionna/Mitsuba <scene> element")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut materials = IndexMap::new();
+                let mut shapes = IndexMap::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "bsdf" => {
+                            let material: Material = map.next_value()?;
+                            match materials.entry(material.id.clone()) {
+                                indexmap::map::Entry::Vacant(entry) => {
+                                    entry.insert(material);
+                                },
+                                indexmap::map::Entry::Occupied(_) => {
+                                    log::warn!(
+                                        "duplicate material ID '{}', the latter was ignored '{:?}'",
+                                        material.id,
+                                        material
+                                    );
+                                },
+                            }
+                        },
+                        "shape" => {
+                            let shape: Shape = map.next_value()?;
+                            match shapes.entry(shape.id.clone()) {
+                                indexmap::map::Entry::Vacant(entry) => {
+                                    entry.insert(shape);
+                                },
+                                indexmap::map::Entry::Occupied(_) => {
+                                    log::warn!(
+                                        "duplicate shape ID '{}', the latter was ignored '{:?}'",
+                                        shape.id,
+                                        shape
+                                    );
+                                },
+                            }
+                        },
+                        _ => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        },
+                    }
+                }
+
+                Ok(SionnaScene {
+                    materials,
+                    shapes,
+                    cached_materials: OnceLock::new(),
+                    cached_shapes: OnceLock::new(),
+                })
             }
         }
 
-        map
-    })
-}
-
-fn deserialize_shapes<'de, D>(deserializer: D) -> Result<IndexMap<String, Shape>, D::Error>
-where
-    D: de::Deserializer<'de>,
-{
-    Vec::<Shape>::deserialize(deserializer).map(|v| {
-        let mut map = IndexMap::with_capacity(v.len());
-
-        for shape in v {
-            if let Some(shape) = map.insert(shape.id.clone(), shape) {
-                log::warn!("duplicate shape ID, the latter was removed '{:?}'", shape);
-            }
-        }
-
-        map
-    })
+        deserializer.deserialize_map(SceneVisitor)
+    }
 }
 
 /// A basic material, that can be linked to EM properties.
-#[pyclass(get_all)]
+#[pyclass]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Material {
     /// str: The material name.
     ///
     /// This can be, e.g., an ITU identifier.
+    #[pyo3(get)]
     pub(crate) name: String,
     /// str: The material ID.
     ///
     /// This is used to match the material id used in shapes.
+    #[pyo3(get)]
     pub(crate) id: String,
     /// tuple[float, float, float]: The material color, used for plotting.
     ///
@@ -93,7 +147,25 @@ pub(crate) struct Material {
     /// case, the color is chosen from a predefined list of colors.
     pub(crate) color: [f32; 3],
     /// typing.Optional[float]: The thickness of the material.
+    #[pyo3(get)]
     pub(crate) thickness: Option<f32>,
+}
+
+#[pymethods]
+impl Material {
+    /// tuple[float, float, float]: The material color, used for plotting.
+    #[getter]
+    fn color(&self) -> (f32, f32, f32) {
+        (self.color[0], self.color[1], self.color[2])
+    }
+}
+
+fn parse_floats(value: &str) -> Result<Vec<f32>, String> {
+    value
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f32>().map_err(|e| e.to_string()))
+        .collect()
 }
 
 fn deserialize_rgb<'de, D>(deserializer: D) -> Result<[f32; 3], D::Error>
@@ -101,22 +173,45 @@ where
     D: de::Deserializer<'de>,
 {
     let value = <String>::deserialize(deserializer)?;
+    let floats = parse_floats(&value).map_err(de::Error::custom)?;
 
-    match value
-        .split_ascii_whitespace()
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        [r_str, g_str, b_str] => {
-            let r = r_str.parse().map_err(de::Error::custom)?;
-            let g = g_str.parse().map_err(de::Error::custom)?;
-            let b = b_str.parse().map_err(de::Error::custom)?;
-            Ok([r, g, b])
-        },
+    match floats.as_slice() {
+        [v] => Ok([*v, *v, *v]),
+        [r, g, b] => Ok([*r, *g, *b]),
         _ => {
             Err(de::Error::custom(
-                "value of <rgb> element must contain three floats",
+                "value of <rgb> element must contain one or three floats",
             ))
+        },
+    }
+}
+
+fn itu_material_color(itu_type: &str) -> [f32; 3] {
+    match itu_type {
+        // Copied from Sionna-RT's code, to match their colors:
+        // https://github.com/NVlabs/sionna-rt/blob/main/src/sionna/rt/radio_materials/itu_material.py
+        "vacuum" => [0.8, 0.8, 0.8],
+        "marble" => [0.701, 0.644, 0.485],
+        "concrete" => [0.539, 0.539, 0.539],
+        "wood" => [0.266, 0.109, 0.060],
+        "metal" => [0.220, 0.220, 0.254],
+        "brick" => [0.402, 0.112, 0.087],
+        "glass" => [0.168, 0.139, 0.509],
+        "floorboard" => [0.539, 0.386, 0.025],
+        "ceiling_board" => [0.376, 0.539, 0.117],
+        "chipboard" => [0.509, 0.159, 0.323],
+        "plasterboard" => [0.051, 0.539, 0.133],
+        "plywood" => [0.136, 0.076, 0.539],
+        "very_dry_ground" => [0.539, 0.319, 0.223],
+        "medium_dry_ground" => [0.539, 0.181, 0.076],
+        "wet_ground" => [0.539, 0.027, 0.147],
+        "clear_acrylic" => [0.8, 0.9, 0.95],
+        "vinyl_tile" => [0.75, 0.75, 0.72],
+        "carpet_tile" => [0.32, 0.35, 0.42],
+        "asphalt_concrete" => [0.18, 0.18, 0.18],
+        other => {
+            log::warn!("unknown material type: {other:#?}, using default color, i.e., black");
+            [0.0, 0.0, 0.0]
         },
     }
 }
@@ -127,166 +222,186 @@ impl<'de> Deserialize<'de> for Material {
         D: de::Deserializer<'de>,
     {
         #[derive(Debug, Deserialize)]
-        struct Rgb {
+        struct RgbElem {
             #[serde(rename(deserialize = "@value"), deserialize_with = "deserialize_rgb")]
             color: [f32; 3],
         }
 
         #[derive(Debug, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        struct Bsdf {
-            #[serde(rename = "rgb")]
-            rgb: Option<Rgb>,
+        struct StringElem {
+            #[serde(rename = "@name")]
+            name: String,
+            #[serde(rename = "@value")]
+            value: String,
         }
 
-        #[derive(Debug)]
-        enum Type {
-            Struct { value: String },
+        #[derive(Debug, Deserialize)]
+        struct FloatElem {
+            #[serde(rename = "@name")]
+            name: String,
+            #[serde(rename = "@value")]
+            value: f32,
         }
 
-        quick_xml::impl_deserialize_for_internally_tagged_enum! {
-            Type, "@name",
-            ("type"    => Struct {
-                #[serde(rename = "@value")]
-                 value: String }),
+        #[derive(Debug, Deserialize)]
+        struct NestedBsdf {
+            #[serde(rename = "rgb", default)]
+            rgb: Option<RgbElem>,
         }
 
-        #[derive(Debug)]
-        enum Thickness {
-            Struct { value: f32 },
+        #[derive(Debug, Default)]
+        struct RawBsdf {
+            r#type: Option<String>,
+            id: Option<String>,
+            bsdf: Option<NestedBsdf>,
+            rgb: Vec<RgbElem>,
+            strings: Vec<StringElem>,
+            floats: Vec<FloatElem>,
         }
 
-        quick_xml::impl_deserialize_for_internally_tagged_enum! {
-            Thickness, "@name",
-            ("thickness"    => Struct {
-                #[serde(rename = "@value")]
-                value: f32,
-            }),
+        struct RawBsdfVisitor;
+
+        impl<'de> de::Visitor<'de> for RawBsdfVisitor {
+            type Value = RawBsdf;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a <bsdf> element")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut raw = RawBsdf::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "@type" => raw.r#type = Some(map.next_value()?),
+                        "@id" => raw.id = Some(map.next_value()?),
+                        "bsdf" => raw.bsdf = Some(map.next_value()?),
+                        "rgb" => raw.rgb.push(map.next_value()?),
+                        "string" => raw.strings.push(map.next_value()?),
+                        "float" => raw.floats.push(map.next_value()?),
+                        _ => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        },
+                    }
+                }
+                Ok(raw)
+            }
         }
 
-        #[derive(Debug)]
-        enum RawMaterial {
-            TwoSided {
-                id: String,
-                bsdf: Bsdf,
-                //thickness: Option<f32>,
-            },
-            ItuRadioMaterial {
-                id: String,
-                r#type: Type,
-                thickness: Option<Thickness>,
-            },
-            Diffuse {
-                id: String,
-                rgb: Option<Rgb>,
-            },
-        }
+        let raw = deserializer.deserialize_map(RawBsdfVisitor)?;
+        let raw_type = raw
+            .r#type
+            .ok_or_else(|| de::Error::missing_field("@type"))?;
+        let raw_id = raw.id.ok_or_else(|| de::Error::missing_field("@id"))?;
 
-        quick_xml::impl_deserialize_for_internally_tagged_enum! {
-            RawMaterial, "@type",
-            ("twosided"    => TwoSided {
-                #[serde(rename = "@id")]
-                id: String,
-                bsdf: Bsdf,
-            }),
-            ("itu-radio-material"  => ItuRadioMaterial {
-                #[serde(rename = "@id")]
-                id: String,
-                #[serde(rename = "string")]
-                r#type: Type,
-                #[serde(rename = "float", default)]
-                thickness: Option<Thickness>,
-            }),
-            ("diffuse"  => Diffuse {
-                #[serde(rename = "@id")]
-                id: String,
-                #[serde(rename = "rgb")]
-                rgb: Option<Rgb>,
-            }),
-        }
-
-        let raw_mat = RawMaterial::deserialize(deserializer)?;
-
-        match raw_mat {
-            RawMaterial::TwoSided { id, bsdf } => {
-                let color = match bsdf.rgb {
-                    Some(Rgb { color }) => color,
-                    None => {
-                        log::warn!(
-                            "material {id:#?} is missing an <rgb> element, using default color, \
-                             i.e., black",
-                        );
-                        [0.0, 0.0, 0.0]
-                    },
-                };
-                Ok(Material {
-                    name: id.strip_prefix("mat-").unwrap_or(&id).to_string(),
-                    id,
-                    color,
-                    thickness: None,
-                })
-            },
-            RawMaterial::Diffuse { id, rgb } => {
+        match raw_type.as_str() {
+            "twosided" => {
+                let rgb = raw
+                    .bsdf
+                    .and_then(|b| b.rgb)
+                    .or_else(|| raw.rgb.into_iter().next());
                 let color = match rgb {
-                    Some(Rgb { color }) => color,
+                    Some(RgbElem { color }) => color,
                     None => {
                         log::warn!(
-                            "material {id:#?} is missing an <rgb> element, using default color, \
+                            "material {:#?} is missing an <rgb> element, using default color, \
                              i.e., black",
+                            raw_id
                         );
                         [0.0, 0.0, 0.0]
                     },
                 };
                 Ok(Material {
-                    name: id.strip_prefix("mat-").unwrap_or(&id).to_string(),
-                    id,
+                    name: raw_id.strip_prefix("mat-").unwrap_or(&raw_id).to_string(),
+                    id: raw_id,
                     color,
                     thickness: None,
                 })
             },
-            RawMaterial::ItuRadioMaterial {
-                id,
-                r#type: Type::Struct { value: r#type },
-                thickness,
-            } => {
-                let color = match r#type.as_str() {
-                    // Copied from Sionna-RT's code, to match their colors:
-                    // https://github.com/NVlabs/sionna-rt/blob/main/src/sionna/rt/radio_materials/itu_material.py
-                    "vacuum" => [0.8, 0.8, 0.8],
-                    "marble" => [0.701, 0.644, 0.485],
-                    "concrete" => [0.539, 0.539, 0.539],
-                    "wood" => [0.266, 0.109, 0.060],
-                    "metal" => [0.220, 0.220, 0.254],
-                    "brick" => [0.402, 0.112, 0.087],
-                    "glass" => [0.168, 0.139, 0.509],
-                    "floorboard" => [0.539, 0.386, 0.025],
-                    "ceiling_board" => [0.376, 0.539, 0.117],
-                    "chipboard" => [0.509, 0.159, 0.323],
-                    "plasterboard" => [0.051, 0.539, 0.133],
-                    "plywood" => [0.136, 0.076, 0.539],
-                    "very_dry_ground" => [0.539, 0.319, 0.223],
-                    "medium_dry_ground" => [0.539, 0.181, 0.076],
-                    "wet_ground" => [0.539, 0.027, 0.147],
-                    "clear_acrylic" => [0.8, 0.9, 0.95],
-                    "vinyl_tile" => [0.75, 0.75, 0.72],
-                    "carpet_tile" => [0.32, 0.35, 0.42],
-                    "asphalt_concrete" => [0.18, 0.18, 0.18],
-                    _ => {
+            "diffuse" | "radio-material" | "absorber" => {
+                let mut thickness: Option<f32> = None;
+                for f in raw.floats {
+                    if f.name == "thickness" {
+                        if thickness.is_some() {
+                            return Err(de::Error::custom("duplicate field `thickness`"));
+                        }
+                        thickness = Some(f.value);
+                    }
+                }
+                let color = match raw.rgb.into_iter().next() {
+                    Some(RgbElem { color }) => color,
+                    None => {
                         log::warn!(
-                            "unknown material type: {type:#?}, using default color, i.e., black",
+                            "material {:#?} is missing an <rgb> element, using default color, \
+                             i.e., black",
+                            raw_id
                         );
                         [0.0, 0.0, 0.0]
                     },
                 };
                 Ok(Material {
-                    name: format!("itu_{type}"),
-                    id,
+                    name: raw_id.strip_prefix("mat-").unwrap_or(&raw_id).to_string(),
+                    id: raw_id,
                     color,
-                    thickness: thickness.map(|t| {
-                        match t {
-                            Thickness::Struct { value: thickness } => thickness,
+                    thickness,
+                })
+            },
+            "itu-radio-material" => {
+                let mut itu_type: Option<String> = None;
+                for s in raw.strings {
+                    if s.name == "type" {
+                        if itu_type.is_some() {
+                            return Err(de::Error::custom("duplicate field `type`"));
                         }
-                    }),
+                        itu_type = Some(s.value);
+                    }
+                }
+                let itu_type = itu_type.ok_or_else(|| {
+                    de::Error::custom("missing field `type` in itu-radio-material")
+                })?;
+
+                let mut thickness: Option<f32> = None;
+                for f in raw.floats {
+                    if f.name == "thickness" {
+                        if thickness.is_some() {
+                            return Err(de::Error::custom("duplicate field `thickness`"));
+                        }
+                        thickness = Some(f.value);
+                    }
+                }
+
+                let color = raw
+                    .rgb
+                    .into_iter()
+                    .next()
+                    .map(|r| r.color)
+                    .unwrap_or_else(|| itu_material_color(&itu_type));
+
+                Ok(Material {
+                    name: format!("itu_{itu_type}"),
+                    id: raw_id,
+                    color,
+                    thickness,
+                })
+            },
+            other => {
+                log::warn!(
+                    "unsupported BSDF type {other:#?} for material {:#?}, using fallback defaults",
+                    raw_id
+                );
+                let color = raw
+                    .rgb
+                    .into_iter()
+                    .next()
+                    .map(|r| r.color)
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                Ok(Material {
+                    name: raw_id.strip_prefix("mat-").unwrap_or(&raw_id).to_string(),
+                    id: raw_id,
+                    color,
+                    thickness: None,
                 })
             },
         }
@@ -294,70 +409,294 @@ impl<'de> Deserialize<'de> for Material {
 }
 
 /// A shape, that is part of a scene.
-#[pyclass(get_all)]
-#[derive(Clone, Debug, Deserialize)]
+#[pyclass]
+#[derive(Clone, Debug)]
 pub(crate) struct Shape {
     /// str: The type of the shape file.
     ///
     /// E.g., `ply` for Stanford PLY format.
-    #[serde(rename(deserialize = "@type"))]
+    #[pyo3(get)]
     pub(crate) r#type: String,
     /// str: The shape ID.
     ///
     /// It should be unique (in a given scene).
-    #[serde(rename(deserialize = "@id"))]
+    #[pyo3(get)]
     pub(crate) id: String,
     /// str: The path to the shape file.
     ///
     /// This path is relative to the scene config file.
-    #[serde(rename(deserialize = "string"), deserialize_with = "deserialize_file")]
+    #[pyo3(get)]
     pub(crate) file: String,
     /// str: The material ID attached to this object.
-    #[serde(
-        rename(deserialize = "ref"),
-        deserialize_with = "deserialize_material_id"
-    )]
+    #[pyo3(get)]
     pub(crate) material_id: String,
+    /// Optional 4x4 homogeneous `to_world` transformation matrix.
+    pub(crate) to_world: Option<Matrix4<f32>>,
 }
 
-fn deserialize_file<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: de::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    struct FileString {
-        #[serde(rename(deserialize = "@name"))]
-        name: String,
-        #[serde(rename(deserialize = "@value"))]
-        value: String,
-    }
-
-    let FileString { name, value } = FileString::deserialize(deserializer)?;
-
-    if name == "filename" {
-        Ok(value)
+fn parse_vec3_attr(
+    value: Option<&str>,
+    x: Option<f32>,
+    y: Option<f32>,
+    z: Option<f32>,
+    default: f32,
+) -> Result<Vector3<f32>, String> {
+    if let Some(val) = value {
+        let floats = parse_floats(val)?;
+        match floats.as_slice() {
+            [v] => Ok(Vector3::new(*v, *v, *v)),
+            [vx, vy, vz] => Ok(Vector3::new(*vx, *vy, *vz)),
+            _ => {
+                Err(format!(
+                    "expected 1 or 3 floats in vector attribute, got {val:?}"
+                ))
+            },
+        }
     } else {
-        Err(de::Error::custom(
-            "value of <string> element must be 'filename'",
+        Ok(Vector3::new(
+            x.unwrap_or(default),
+            y.unwrap_or(default),
+            z.unwrap_or(default),
         ))
     }
 }
 
-fn deserialize_material_id<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: de::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    struct MaterialId {
-        #[serde(rename(deserialize = "@id"))]
-        id: String,
+fn parse_transform_matrix(steps: Vec<TransformStep>) -> Result<Matrix4<f32>, String> {
+    let mut acc = Matrix4::<f32>::identity();
+    for step in steps {
+        let m = match step {
+            TransformStep::Translate { x, y, z, value } => {
+                let v = parse_vec3_attr(value.as_deref(), x, y, z, 0.0)?;
+                Matrix4::new_translation(&v)
+            },
+            TransformStep::Scale { x, y, z, value } => {
+                let v = parse_vec3_attr(value.as_deref(), x, y, z, 1.0)?;
+                Matrix4::new_nonuniform_scaling(&v)
+            },
+            TransformStep::Rotate { x, y, z, angle } => {
+                let axis = Vector3::new(x.unwrap_or(0.0), y.unwrap_or(0.0), z.unwrap_or(0.0));
+                let norm = axis.norm();
+                if norm == 0.0 {
+                    Matrix4::identity()
+                } else {
+                    let unit_axis = Unit::new_unchecked(axis / norm);
+                    Matrix4::from_axis_angle(&unit_axis, angle.to_radians())
+                }
+            },
+            TransformStep::Matrix { value } => {
+                let floats = parse_floats(&value)?;
+                if floats.len() != 16 {
+                    return Err(format!(
+                        "<matrix> must contain 16 floats, got {}",
+                        floats.len()
+                    ));
+                }
+                Matrix4::from_row_slice(&floats)
+            },
+            TransformStep::LookAt { origin, target, up } => {
+                let o = parse_vec3_attr(Some(&origin), None, None, None, 0.0)?;
+                let t = parse_vec3_attr(Some(&target), None, None, None, 0.0)?;
+                let u = parse_vec3_attr(up.as_deref(), None, None, None, 0.0)
+                    .unwrap_or_else(|_| Vector3::new(0.0, 0.0, 1.0));
+                let dir = (t - o).normalize();
+                let left = u.cross(&dir).normalize();
+                let new_up = dir.cross(&left);
+                Matrix4::new(
+                    left.x, new_up.x, dir.x, o.x, left.y, new_up.y, dir.y, o.y, left.z, new_up.z,
+                    dir.z, o.z, 0.0, 0.0, 0.0, 1.0,
+                )
+            },
+        };
+        // Mitsuba composes transform children sequentially: first child applies first.
+        acc = m * acc;
     }
+    Ok(acc)
+}
 
-    MaterialId::deserialize(deserializer).map(|mat_id| mat_id.id)
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TransformStep {
+    Translate {
+        #[serde(rename = "@x")]
+        x: Option<f32>,
+        #[serde(rename = "@y")]
+        y: Option<f32>,
+        #[serde(rename = "@z")]
+        z: Option<f32>,
+        #[serde(rename = "@value")]
+        value: Option<String>,
+    },
+    Scale {
+        #[serde(rename = "@x")]
+        x: Option<f32>,
+        #[serde(rename = "@y")]
+        y: Option<f32>,
+        #[serde(rename = "@z")]
+        z: Option<f32>,
+        #[serde(rename = "@value")]
+        value: Option<String>,
+    },
+    Rotate {
+        #[serde(rename = "@x")]
+        x: Option<f32>,
+        #[serde(rename = "@y")]
+        y: Option<f32>,
+        #[serde(rename = "@z")]
+        z: Option<f32>,
+        #[serde(rename = "@angle", default)]
+        angle: f32,
+    },
+    Matrix {
+        #[serde(rename = "@value")]
+        value: String,
+    },
+    LookAt {
+        #[serde(rename = "@origin")]
+        origin: String,
+        #[serde(rename = "@target")]
+        target: String,
+        #[serde(rename = "@up")]
+        up: Option<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for Shape {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        #[derive(Debug, Deserialize)]
+        struct ShapeString {
+            #[serde(rename = "@name")]
+            name: String,
+            #[serde(rename = "@value")]
+            value: String,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct ShapeRef {
+            #[serde(rename = "@id")]
+            id: String,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct ShapeTransform {
+            #[serde(rename = "@name", default)]
+            name: Option<String>,
+            #[serde(rename = "$value", default)]
+            steps: Vec<TransformStep>,
+        }
+
+        #[derive(Debug, Default)]
+        struct RawShape {
+            r#type: Option<String>,
+            id: String,
+            strings: Vec<ShapeString>,
+            refs: Vec<ShapeRef>,
+            transforms: Vec<ShapeTransform>,
+        }
+
+        struct RawShapeVisitor;
+
+        impl<'de> de::Visitor<'de> for RawShapeVisitor {
+            type Value = RawShape;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a <shape> element")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut raw = RawShape::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "@type" => raw.r#type = Some(map.next_value()?),
+                        "@id" => raw.id = map.next_value()?,
+                        "string" => raw.strings.push(map.next_value()?),
+                        "ref" => raw.refs.push(map.next_value()?),
+                        "transform" => raw.transforms.push(map.next_value()?),
+                        _ => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        },
+                    }
+                }
+                Ok(raw)
+            }
+        }
+
+        let raw = deserializer.deserialize_map(RawShapeVisitor)?;
+        let raw_type = raw
+            .r#type
+            .ok_or_else(|| de::Error::missing_field("@type"))?;
+
+        let mut file = String::new();
+        for s in raw.strings {
+            if s.name == "filename" {
+                file = s.value;
+                break;
+            }
+        }
+
+        let material_id = raw
+            .refs
+            .into_iter()
+            .next()
+            .map(|r| r.id)
+            .unwrap_or_default();
+
+        let mut to_world: Option<Matrix4<f32>> = None;
+        for tf in raw.transforms {
+            if tf.name.as_deref().unwrap_or("to_world") == "to_world" && !tf.steps.is_empty() {
+                let m = parse_transform_matrix(tf.steps).map_err(de::Error::custom)?;
+                to_world = Some(match to_world {
+                    Some(prev) => m * prev,
+                    None => m,
+                });
+            }
+        }
+
+        Ok(Shape {
+            r#type: raw_type,
+            id: raw.id,
+            file,
+            material_id,
+            to_world,
+        })
+    }
 }
 
 #[pymethods]
 impl SionnaScene {
+    /// dict[str, Material]: A mapping between material IDs and actual materials.
+    #[getter]
+    fn materials<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        if let Some(dict) = self.cached_materials.get() {
+            return Ok(dict.bind(py).clone());
+        }
+        let dict = PyDict::new(py);
+        for (k, v) in &self.materials {
+            dict.set_item(k, v.clone())?;
+        }
+        let _ = self.cached_materials.set(dict.clone().unbind());
+        Ok(dict)
+    }
+
+    /// dict[str, Shape]: A mapping between shape IDs and actual shapes.
+    #[getter]
+    fn shapes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        if let Some(dict) = self.cached_shapes.get() {
+            return Ok(dict.bind(py).clone());
+        }
+        let dict = PyDict::new(py);
+        for (k, v) in &self.shapes {
+            dict.set_item(k, v.clone())?;
+        }
+        let _ = self.cached_shapes.set(dict.clone().unbind());
+        Ok(dict)
+    }
+
     /// Load a Sionna scene from a XML file.
     ///
     /// Args:
@@ -367,8 +706,8 @@ impl SionnaScene {
     ///     SionnaScene: The corresponding scene.
     #[classmethod]
     #[pyo3(name = "load_xml")]
-    pub(crate) fn py_load_xml(_: &Bound<'_, PyType>, file: PathBuf) -> PyResult<Self> {
-        Self::load_xml(&file)
+    pub(crate) fn py_load_xml(cls: &Bound<'_, PyType>, file: PathBuf) -> PyResult<Self> {
+        cls.py().allow_threads(|| Self::load_xml(&file))
     }
 }
 

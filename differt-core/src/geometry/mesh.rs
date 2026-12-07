@@ -6,6 +6,7 @@ use std::{
 };
 
 use indexmap::IndexMap;
+use nalgebra::{Matrix4, Vector4};
 use numpy::{PyArray1, PyArray2, ndarray::arr2};
 use obj::raw::object::{RawObj, parse_obj};
 use ply_rs::{parser, ply};
@@ -176,6 +177,17 @@ impl Mesh {
     pub(crate) fn clear_materials(&mut self) {
         self.material_names.clear();
         self.face_materials = None;
+    }
+
+    pub(crate) fn transform(&mut self, matrix: &Matrix4<f32>) {
+        for v in self.vertices.iter_mut() {
+            let p = matrix * Vector4::new(v[0], v[1], v[2], 1.0);
+            if p.w != 0.0 && p.w != 1.0 {
+                *v = [p.x / p.w, p.y / p.w, p.z / p.w];
+            } else {
+                *v = [p.x, p.y, p.z];
+            }
+        }
     }
 
     pub(crate) fn set_face_color(&mut self, color: Option<&[f32; 3]>) {

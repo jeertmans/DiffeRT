@@ -5,7 +5,7 @@ use std::{
 
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyType};
 
-use super::sionna::SionnaScene;
+use super::sionna::{Material, SionnaScene};
 use crate::geometry::mesh::Mesh;
 
 /// Return the set of material names for which at least two materials
@@ -28,6 +28,23 @@ fn non_uniform_material_names(sionna: &SionnaScene) -> HashSet<String> {
     }
 
     non_uniform
+}
+
+/// Resolve the disambiguated material name for a Sionna XML material.
+fn resolved_material_name(
+    mat: &Material,
+    non_uniform_names: &HashSet<String>,
+    thicknessless_names: &HashSet<&str>,
+) -> String {
+    if let Some(thickness) = mat.thickness {
+        if non_uniform_names.contains(&mat.name) {
+            if thicknessless_names.contains(mat.id.as_str()) {
+                return format!("{}#thickness={thickness}", mat.id);
+            }
+            return mat.id.clone();
+        }
+    }
+    mat.name.clone()
 }
 
 /// A scene that contains one mesh, usually being the results of multiple call to :meth:`Mesh.append<differt_core.geometry.Mesh.append>`.
@@ -68,6 +85,12 @@ impl Scene {
         })?;
 
         let non_uniform_names = non_uniform_material_names(&sionna);
+        let thicknessless_names: HashSet<&str> = sionna
+            .materials
+            .values()
+            .filter(|m| m.thickness.is_none())
+            .map(|m| m.name.as_str())
+            .collect();
 
         let mut mesh = Mesh::default();
 
@@ -81,6 +104,10 @@ impl Scene {
                     continue;
                 },
             };
+
+            if let Some(matrix) = &shape.to_world {
+                other_mesh.transform(matrix);
+            }
 
             let material = sionna.materials.get(&shape.material_id);
 
@@ -101,13 +128,8 @@ impl Scene {
             // 'if mat.thickness is None: continue'), so keying a
             // thickness-less shape by id here would leave it without any
             // matching entry in the Python-side materials mapping.
-            let material_name = material.map(|mat| {
-                if mat.thickness.is_some() && non_uniform_names.contains(&mat.name) {
-                    mat.id.clone()
-                } else {
-                    mat.name.clone()
-                }
-            });
+            let material_name = material
+                .map(|mat| resolved_material_name(mat, &non_uniform_names, &thicknessless_names));
 
             if material_name.is_some() {
                 other_mesh.clear_materials();
@@ -195,6 +217,7 @@ mod tests {
         let sionna = SionnaScene {
             materials,
             shapes: IndexMap::new(),
+            ..Default::default()
         };
 
         let non_uniform = non_uniform_material_names(&sionna);
