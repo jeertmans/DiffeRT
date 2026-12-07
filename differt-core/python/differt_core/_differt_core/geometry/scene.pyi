@@ -1,9 +1,12 @@
 from os import PathLike
 
-from differt_core.geometry import Mesh
+from .mesh import Mesh
+from .sionna import SionnaScene
 
 class Scene:
-    mesh: Mesh
-
+    @property
+    def mesh(self) -> Mesh: ...
+    @property
+    def sionna_scene(self) -> SionnaScene: ...
     @classmethod
     def load_xml(cls, file: str | PathLike[str]) -> Scene: ...

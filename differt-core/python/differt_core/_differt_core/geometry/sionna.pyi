@@ -1,20 +1,29 @@
 from os import PathLike
 
 class SionnaScene:
-    shapes: dict[str, Shape]
-    materials: dict[str, Material]
-
+    @property
+    def shapes(self) -> dict[str, Shape]: ...
+    @property
+    def materials(self) -> dict[str, Material]: ...
     @classmethod
     def load_xml(cls, file: str | PathLike[str]) -> SionnaScene: ...
 
 class Material:
-    name: str
-    id: str
-    color: tuple[float, float, float]
-    thickness: float | None
+    @property
+    def name(self) -> str: ...
+    @property
+    def id(self) -> str: ...
+    @property
+    def color(self) -> tuple[float, float, float]: ...
+    @property
+    def thickness(self) -> float | None: ...
 
 class Shape:
-    type: str
-    id: str
-    file: str
-    material_id: str
+    @property
+    def type(self) -> str: ...
+    @property
+    def id(self) -> str: ...
+    @property
+    def file(self) -> str: ...
+    @property
+    def material_id(self) -> str: ...
