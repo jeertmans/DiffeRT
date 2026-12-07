@@ -751,7 +751,11 @@ def _populate_materials(
             continue
 
         is_non_uniform = mat.name in non_uniform_names
-        key = mat.id if is_non_uniform else mat.name
+        key = (
+            f"{mat.id}#thickness={mat.thickness}"
+            if is_non_uniform and mat.id == mat.name
+            else (mat.id if is_non_uniform else mat.name)
+        )
         existing = materials.get(key)
 
         if (
@@ -770,10 +774,9 @@ def _populate_materials(
             # A brand new key that does not match 'value.name' (nor any of its
             # aliases) would otherwise be silently stored under 'value.name' by
             # 'MaterialsDict.__setitem__', so the material must be renamed to
-            # its unique id to be kept distinguishable. 'name' is a static
-            # field, so it must be replaced via 'dataclasses.replace' rather
-            # than 'eqx.tree_at', which only rewrites pytree leaves.
-            value = dataclasses.replace(value, name=key)
+            # its unique id and its generic aliases cleared so it does not
+            # shadow the base ITU material alias.
+            value = dataclasses.replace(value, name=key, aliases=())
         materials[key] = eqx.tree_at(
             lambda m: m.thickness,
             value,

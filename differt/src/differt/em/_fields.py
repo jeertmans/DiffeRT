@@ -192,8 +192,13 @@ class TracedFields(eqx.Module):
         Returns:
             The received power in dBW.
         """
+        masked_fields = (
+            jnp.where(self.mask, self.fields, 0.0)
+            if self.mask.dtype == jnp.bool_
+            else jnp.where(self.mask > 0.0, self.fields, 0.0)
+        )
         return compute_received_power(
-            self.fields, z_0=z_0, coherent=coherent, axis=axis
+            masked_fields, z_0=z_0, coherent=coherent, axis=axis
         )
 
     def cir(self) -> tuple[Float[Array, "*batch"], Complex[Array, "*batch"]]:
@@ -222,9 +227,12 @@ class TracedFields(eqx.Module):
             invalid paths that are set to zero.
         """
         if self.mask.dtype != jnp.bool_:
-            return jnp.sum(fun(self.fields) * self.mask, axis=axis)
+            active = self.mask != 0.0
+            safe_fields = jnp.where(active, self.fields, 0.0)
+            return jnp.sum(fun(safe_fields) * self.mask, axis=axis)
 
-        return jnp.sum(fun(self.fields), axis=axis, where=self.mask)
+        safe_fields = jnp.where(self.mask, self.fields, 0.0)
+        return jnp.sum(fun(safe_fields), axis=axis, where=self.mask)
 
     @classmethod
     def from_paths(

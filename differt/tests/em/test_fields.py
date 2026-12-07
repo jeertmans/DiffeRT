@@ -1,4 +1,5 @@
 import chex
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import pytest
@@ -411,3 +412,48 @@ def test_jit_and_gradients_on_traced_fields() -> None:
     grads = grad_loss(rx_pos_init)
     assert grads[0] < 0.0
     assert jnp.all(jnp.isfinite(grads))
+
+
+def test_out_of_range_itu_material_power_mask_and_jones_vectors() -> None:
+    # Out-of-range frequency raises on active bounce, passes when path is masked out
+    mesh = Mesh.plane(
+        jnp.array([0.0, 0.0, 0.0]),
+        normal=jnp.array([0.0, 0.0, 1.0]),
+        side_length=20.0,
+    ).set_materials("Concrete")
+    active_paths = TracedPaths(
+        vertices=jnp.array([[[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [2.0, 0.0, 1.0]]]),
+        objects=jnp.array([[-1, 0, -1]]),
+        mask=jnp.array([True]),
+        interaction_types=jnp.array([[InteractionType.REFLECTION]]),
+    )
+    with pytest.raises(Exception, match="valid frequency range"):
+        compute_received_fields(active_paths, mesh, 105e9)
+
+    inactive_paths = eqx.tree_at(lambda p: p.mask, active_paths, jnp.array([False]))
+    fields_inactive = compute_received_fields(inactive_paths, mesh, 105e9)
+    chex.assert_trees_all_equal(fields_inactive, jnp.array([0.0 + 0j]))
+
+    # TracedFields.power() masks invalid entries and returns -inf for zero power
+    tf = TracedFields(
+        fields=jnp.array([1.0 + 0j, 10.0 + 0j]),
+        delay=jnp.array([1e-8, 2e-8]),
+        frequency=jnp.array(1e9),
+        mask=jnp.array([True, False]),
+    )
+    pw_vals = tf.power()
+    assert jnp.isfinite(pw_vals[0])
+    assert pw_vals[1] == -jnp.inf
+
+    # 2D Jones vectors and complex RX conjugation
+    los = _los_paths([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])
+    rhcp = jnp.array([1.0, 1j]) / jnp.sqrt(2.0)
+    lhcp = jnp.array([1.0, -1j]) / jnp.sqrt(2.0)
+    f_co = compute_received_fields(
+        los, Mesh.empty(), 1e9, tx_polarization=rhcp, rx_polarization=rhcp
+    )
+    f_cross = compute_received_fields(
+        los, Mesh.empty(), 1e9, tx_polarization=rhcp, rx_polarization=lhcp
+    )
+    assert float(jnp.abs(f_co[0])) > 0.0
+    chex.assert_trees_all_close(f_cross, jnp.array([0.0 + 0j]), atol=1e-6)
