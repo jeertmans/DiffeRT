@@ -346,7 +346,6 @@ def _reflection_matrix_core(
 
 @eqx.filter_jit
 def _scattering_matrix_core(
-    paths: TracedPaths,
     k: Float[Array, "*batch num_segments 3"],
     k_in: Float[Array, "*batch order 3"],
     k_out: Float[Array, "*batch order 3"],
@@ -375,15 +374,21 @@ def _scattering_matrix_core(
     edge_2 = triangle_vertices[..., 2, :] - triangle_vertices[..., 0, :]
     triangle_area = 0.5 * jnp.linalg.norm(jnp.cross(edge_1, edge_2), axis=-1)
 
-    path_segments = jnp.diff(paths.vertices, axis=-2)
-    _, s = normalize(path_segments, keepdims=True)
-    s_out = s[..., 1:, 0]
-
-    solid_angle = safe_divide(triangle_area, s_out**2)
-    amplitude = s_val * jnp.sqrt(f_s * solid_angle)
+    # Effective illuminated cross-section includes cos(theta_i); the 1/(s_in * s_out)
+    # spherical spreading is supplied by propagate_wavefront / spreading_factor.
+    cos_theta_i_pos = jnp.clip(cos_theta_i, 0.0, 1.0)
+    radicand = jnp.maximum(f_s * cos_theta_i_pos * triangle_area, 0.0)
+    rad_zero = radicand <= 0.0
+    amplitude = s_val * jnp.where(
+        rad_zero,
+        jnp.zeros_like(radicand),
+        jnp.sqrt(jnp.where(rad_zero, jnp.ones_like(radicand), radicand)),
+    )
     a_s, a_p = amplitude * gamma_s, amplitude * gamma_p
 
-    (e_i_s, e_i_p), (e_r_s, e_r_p) = sp_directions(k_in, k_out, obj_normals)
+    # Independent incident and scattered planes of incidence (non-specular k_out).
+    (e_i_s, e_i_p), _ = sp_directions(k_in, k_in, obj_normals)
+    (e_r_s, e_r_p), _ = sp_directions(k_out, k_out, obj_normals)
 
     theta_hat, phi_hat = _spherical_basis(k)
     theta_in, phi_in = theta_hat[..., :-1, :], phi_hat[..., :-1, :]
@@ -392,27 +397,21 @@ def _scattering_matrix_core(
     in_rot = sp_rotation_matrix(theta_in, phi_in, e_i_s, e_i_p)
     out_rot = sp_rotation_matrix(e_r_s, e_r_p, theta_out, phi_out)
 
-    # Real-valued (no phase shift beyond the overall path phase), but
-    # cast to complex for dtype-consistency with the other interaction
-    # types' matrices, which 'transition_matrices' combines via
-    # 'jnp.where'.
-    dtype = jnp.result_type(paths.vertices)
-    cdtype = jnp.complex128 if dtype == jnp.float64 else jnp.complex64
-    zero = jnp.zeros_like(a_s, dtype=cdtype)
-    a_s, a_p = a_s.astype(cdtype), a_p.astype(cdtype)
-    d_j = jnp.stack(
-        [jnp.stack([a_s, zero], axis=-1), jnp.stack([zero, a_p], axis=-1)],
-        axis=-2,
-    )
-
-    theta_x = jnp.arcsin(jnp.sqrt(xpd_val))
-    cos_x, sin_x = jnp.cos(theta_x), jnp.sin(theta_x)
+    xpd_clamped = jnp.clip(xpd_val, 0.0, 1.0)
+    sin_x = jnp.sqrt(jnp.where(xpd_clamped <= 0.0, 1.0, xpd_clamped))
+    sin_x = jnp.where(xpd_clamped <= 0.0, 0.0, sin_x)
+    cos_x = jnp.sqrt(jnp.where(xpd_clamped >= 1.0, 1.0, 1.0 - xpd_clamped))
+    cos_x = jnp.where(xpd_clamped >= 1.0, 0.0, cos_x)
     j_xpd = jnp.stack(
         [jnp.stack([cos_x, -sin_x], axis=-1), jnp.stack([sin_x, cos_x], axis=-1)],
         axis=-2,
-    ).astype(cdtype)
+    )
 
-    return jnp.matmul(out_rot, jnp.matmul(j_xpd, jnp.matmul(d_j, in_rot)))
+    real_mat = jnp.matmul(
+        out_rot,
+        jnp.matmul(j_xpd, jnp.stack((a_s, a_p), axis=-1)[..., None] * in_rot),
+    )
+    return jax.lax.complex(real_mat, jnp.zeros_like(real_mat))
 
 
 @eqx.filter_jit
@@ -1100,7 +1099,6 @@ class GeometricFieldSolver(AbstractFieldSolver):
         triangle_vertices = jnp.take(mesh.triangle_vertices, obj_indices, axis=0)
 
         return _scattering_matrix_core(
-            paths,
             k,
             k_in,
             k_out,
