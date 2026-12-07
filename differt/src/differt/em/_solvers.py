@@ -22,6 +22,20 @@ from ._utils import _spherical_basis, sp_directions, sp_rotation_matrix
 from ._wavefront import _ASTIGMATIC_TUPLE_LEN, WavefrontState, propagate_wavefront
 
 
+def _angle_on_0_2pi(
+    x: Float[Array, " *batch"],
+    y: Float[Array, " *batch"],
+) -> Float[Array, " *batch"]:
+    """Compute angle in ``[0, 2*pi)`` from ``(x, y)`` with finite gradients at ``(0, 0)``.
+
+    Returns:
+        Angles wrapped to ``[0, 2 * pi)``.
+    """
+    is_zero = (x == 0.0) & (y == 0.0)
+    x_safe = jnp.where(is_zero, jnp.ones_like(x), x)
+    return jnp.mod(jnp.arctan2(y, x_safe), 2.0 * jnp.pi)
+
+
 def _wavefront_radii(
     tx_wavefront_radii: Float[ArrayLike, "*#batch"]
     | tuple[Float[ArrayLike, "*#batch"], Float[ArrayLike, "*#batch"]]
@@ -524,15 +538,15 @@ def _diffraction_matrix_core(
     ko_dot_e = jnp.sum(k_out * e_hat, axis=-1, keepdims=True)
     ko_proj, _ = normalize(k_out - ko_dot_e * e_hat)
 
-    phi_prime = jnp.pi - jnp.arccos(
-        jnp.clip(-jnp.sum(ki_proj * t0_hat, axis=-1), -1.0, 1.0)
+    # Smooth atan2-based angles in [0, 2*pi) avoiding arccos/sign discontinuities.
+    phi_prime = _angle_on_0_2pi(
+        -jnp.sum(ki_proj * t0_hat, axis=-1),
+        -jnp.sum(ki_proj * n0, axis=-1),
     )
-    phi_prime = phi_prime * -jnp.sign(-jnp.sum(ki_proj * n0, axis=-1))
-    phi_prime = phi_prime + jnp.pi
-
-    phi = jnp.pi - jnp.arccos(jnp.clip(jnp.sum(ko_proj * t0_hat, axis=-1), -1.0, 1.0))
-    phi = phi * -jnp.sign(jnp.sum(ko_proj * n0, axis=-1))
-    phi = phi + jnp.pi
+    phi = _angle_on_0_2pi(
+        jnp.sum(ko_proj * t0_hat, axis=-1),
+        jnp.sum(ko_proj * n0, axis=-1),
+    )
 
     cos_beta_0 = jnp.clip(jnp.abs(jnp.sum(k_in * e_hat, axis=-1)), 0.0, 1.0)
     sin_beta_0 = jnp.sqrt(1.0 - cos_beta_0**2)

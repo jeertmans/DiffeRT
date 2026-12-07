@@ -220,11 +220,47 @@ def F(z: Float[Array, " *batch"]) -> Complex[Array, " *batch"]:
             >>> ax2.set_ylabel("Phase (°) - dashed line")  # doctest: +SKIP
             >>> plt.tight_layout()  # doctest: +SKIP
     """
-    factor = jnp.sqrt(jnp.pi / 2)
-    sqrt_z = jnp.sqrt(z)
+    z_arr = jnp.asarray(z)
+    dtype = jnp.result_type(z_arr, jnp.float32)
+    cdtype = jnp.complex128 if dtype == jnp.float64 else jnp.complex64
+    z_arr = z_arr.astype(dtype)
 
+    small_z_threshold = 1e-7
+    large_z_threshold = 20.0
+    is_nonpos = z_arr <= 0.0
+    is_small = (z_arr > 0.0) & (z_arr < small_z_threshold)
+    is_large = z_arr > large_z_threshold
+    is_mid = ~(is_nonpos | is_small | is_large)
+
+    # Small-z series (accurate to O(z^(5/2)), avoids sqrt'(0) NaN).
+    z_small = jnp.where(is_small, z_arr, jnp.asarray(1e-8, dtype=dtype))
+    f_small = jnp.sqrt(jnp.pi * z_small) * jnp.exp(
+        1j * (z_small + jnp.pi / 4.0)
+    ) - 2j * z_small * jnp.exp(1j * z_small)
+
+    # Mid-range: exact Fresnel integrals.
+    z_mid = jnp.where(is_mid, z_arr, jnp.ones_like(z_arr))
+    factor = jnp.sqrt(jnp.pi / 2.0)
+    sqrt_z = jnp.sqrt(z_mid)
     s, c = jsp.fresnel(sqrt_z / factor)
-    return 2j * sqrt_z * jnp.exp(1j * z) * (factor * ((1 - 1j) / 2 - c + 1j * s))
+    f_mid = (
+        2j * sqrt_z * jnp.exp(1j * z_mid) * (factor * ((1.0 - 1j) / 2.0 - c + 1j * s))
+    )
+
+    # Large-z Kouyoumjian-Pathak asymptotic series (avoids float32 catastrophic cancellation).
+    z_large = jnp.where(is_large, z_arr, jnp.asarray(20.0, dtype=dtype))
+    inv_z = 1.0 / z_large
+    inv_z2 = inv_z * inv_z
+    f_large = (
+        1.0
+        + 0.5j * inv_z
+        - 0.75 * inv_z2
+        - 1.875j * inv_z2 * inv_z
+        + 6.5625 * inv_z2 * inv_z2
+    )
+
+    out = jnp.where(is_large, f_large, jnp.where(is_small, f_small, f_mid))
+    return jnp.where(is_nonpos, jnp.zeros_like(out, dtype=cdtype), out).astype(cdtype)
 
 
 @jax.jit(inline=True, static_argnames=("mode"))
@@ -240,15 +276,24 @@ def _cot_times_F(
     beta_boundary = 2 * n * jnp.pi * N - mode_sign * jnp.pi
     delta = beta - beta_boundary
 
-    threshold = 1e-5
-    is_near_boundary = jnp.abs(delta) < threshold
+    a_raw = 2.0 * jnp.sin(delta / 2.0) ** 2
+    z_raw = k * L_val * a_raw
+    threshold = 1e-3
+    z_threshold = 1e-4
+    # Gate the small-argument expansion on BOTH |delta| and z = k*L*a so it
+    # never triggers when k*L is large (high frequency / large distance) where
+    # z is not small!
+    is_near_boundary = (jnp.abs(delta) < threshold) & (z_raw < z_threshold)
 
-    # Limit value as delta -> 0, i.e., lim cot(x) * F(z) as x -> N*pi, using
-    # cot(x) ~ 1/(x - N*pi) and the small-z asymptotic F(z) ~ (1+j) sqrt(pi z / 2)
-    # (both to first order in delta): cot(x_safe) ~ 2n*mode_sign/delta and
-    # F(z_safe) ~ (1+j) |delta| sqrt(pi k L_val) / 2, whose product is
-    # n * mode_sign * sign(delta) * (1+j) * sqrt(pi k L_val).
-    limit_val = mode_sign * _sign(delta) * n * (1.0 + 1j) * jnp.sqrt(jnp.pi * k * L_val)
+    # Small-delta expansion of cot(N*pi + mode_sign*delta/(2n)) * F(k*L*a):
+    #   cot(x) ~ 2n / (mode_sign * delta)
+    #   F(z)   ~ (1+j)/2 * sqrt(pi*k*L) * |delta| - j * k * L * delta^2
+    #   prod   ~ n * mode_sign * sign(delta) * (1+j) * sqrt(pi*k*L)
+    #            - 2j * n * mode_sign * k * L * delta.
+    limit_val = (
+        mode_sign * _sign(delta) * n * (1.0 + 1j) * jnp.sqrt(jnp.pi * k * L_val)
+        - 2j * n * mode_sign * k * L_val * delta
+    )
 
     # Safe delta to prevent division by zero/NaN inside unselected paths in jnp.where
     delta_safe = jnp.where(is_near_boundary, threshold, delta)

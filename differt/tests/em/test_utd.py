@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import scipy.special as sp
-from jaxtyping import PRNGKeyArray
+from jaxtyping import Array, Float, PRNGKeyArray
 
 from differt.em._utd import F, L_i, _a, _cot_times_F, diffraction_coefficients
 
@@ -266,7 +266,32 @@ def test_lossy_diffraction_coefficients() -> None:
     assert not jnp.isnan(grad_val)
 
 
-def test_oblique_wedge_fresnel_angle() -> None:
+def test_f_transition_regimes_and_oblique_wedge() -> None:
+    # Small, mid, and large z must stay accurate and finite-grad in float32
+    def f_loss(z: Float[Array, ""]) -> Float[Array, ""]:
+        val = F(z)
+        return jnp.real(val) + jnp.imag(val)
+
+    for z_val in (1e-9, 1.0, 100.0):
+        z_arr = jnp.asarray(z_val)
+        v = F(z_arr)
+        g = jax.grad(f_loss)(z_arr)
+        assert jnp.isfinite(v)
+        assert jnp.isfinite(g)
+    # Large-z asymptotic approaches 1 + j/(2z) without float32 cancellation
+    chex.assert_trees_all_close(F(jnp.asarray(100.0)), 1.0 + 0.005j, atol=1e-3)
+
+    # _cot_times_F stays accurate at large k*L near delta = 1e-4
+    val = _cot_times_F(
+        jnp.asarray(jnp.pi + 1e-4),
+        jnp.asarray(1.5),
+        jnp.asarray(1e4),
+        jnp.asarray(1e2),
+        "-",
+    )
+    assert jnp.isfinite(val)
+
+    # Oblique incidence (sin_beta_0 < 1) scales dielectric face reflection angles
     ds_norm, _ = diffraction_coefficients(
         50.0, 1.5, 0.5, 1.0, 10.0, sin_beta_0=1.0, n_r_o=2.5 - 0.1j, n_r_n=2.5 - 0.1j
     )
