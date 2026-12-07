@@ -517,8 +517,7 @@ def _diffraction_matrix_core(
     k, s = normalize(path_segments, keepdims=True)
     k_in = k[..., :-1, :]
     k_out = k[..., 1:, :]
-    s_prime = s[..., :-1, 0]
-    s_out = s[..., 1:, 0]
+    s_seg = s[..., 0]
 
     # Orient the 0-/n-face labeling per bounce, based on the
     # incident ray's propagation direction, so that the 0-face is the
@@ -560,56 +559,33 @@ def _diffraction_matrix_core(
         jnp.sqrt(jnp.where(sin_zero, jnp.ones_like(sin_beta_0_sq), sin_beta_0_sq)),
     )
 
-    # The incident wavefront's radius of curvature at the diffraction
-    # point is 's_prime' away from an ideal point source at the
-    # transmitter; only add the resolved wavefront radius when this
-    # bounce is the *first* interaction (order index 0), since it is
-    # only there that 's_prime' is the distance from the transmitter
-    # itself.
-    radii = _wavefront_radii(resolved_tx_wf)
-    is_first_bounce = jnp.arange(s_prime.shape[-1]) == 0
-
-    if radii is None:
-        # A planar wavefront has no associated point-source distance to
-        # add; for a first-bounce diffraction, this is exactly the
-        # well-known plane-wave-incidence formula (the radii-based
-        # formula below is not simply evaluated at 'rho_i -> inf', which
-        # would be a 0/0 (NaN) division).
-        L_planar = s_out * sin_beta_0**2  # ruff: ignore[non-lowercase-variable-in-function]
-        L_other = safe_divide(s_prime * s_out, s_prime + s_out) * sin_beta_0**2  # ruff: ignore[non-lowercase-variable-in-function]
-        L = jnp.where(is_first_bounce, L_planar, L_other)  # ruff: ignore[non-lowercase-variable-in-function]
-    else:
-        rho_s, rho_p = radii
-        rho_i = s_prime + jnp.where(is_first_bounce, rho_s[..., None], 0.0)
-        L_spherical = (  # ruff: ignore[non-lowercase-variable-in-function]
-            safe_divide(rho_i * s_out, rho_i + s_out) * sin_beta_0**2
+    # Cumulative distance from each bounce j to the next DIFFRACTION/SCATTERING
+    # bounce (or RX if none follows), matching multi-bounce UTD propagation.
+    order = paths.order
+    s_after_list: list[Float[Array, " *batch"]] = [s_seg[..., order]] * order
+    running_s = s_seg[..., order]
+    for j in range(order - 1, -1, -1):
+        s_after_list[j] = running_s
+        kind_j = paths.interaction_types[..., j]
+        resets_j = (kind_j == InteractionType.DIFFRACTION) | (
+            kind_j == InteractionType.SCATTERING
         )
+        running_s = jnp.where(resets_j, s_seg[..., j], running_s + s_seg[..., j])
+    s_after_arr = jnp.stack(s_after_list, axis=-1)
 
-        if isinstance(resolved_tx_wf, (int, float)):
-            L = L_spherical  # ruff: ignore[non-lowercase-variable-in-function]
-        else:
-            pw = propagate_wavefront(paths, mesh, resolved_tx_wf)
-            rho_1_i = pw.incident_radii[..., 0]
-            rho_2_i = pw.incident_radii[..., 1]
-            rho_e_i = pw.incident_radii[..., 2]
+    pw = propagate_wavefront(paths, mesh, resolved_tx_wf)
+    rho_1_i = pw.incident_radii[..., 0]
+    rho_2_i = pw.incident_radii[..., 1]
+    rho_e_i = pw.incident_radii[..., 2]
 
-            # Formulate L_astigmatic using curvatures kappa = 1/rho, matching
-            # McNamara et al. (1990), Eq. (6.25), p. 270 (PDF p. 144), while
-            # avoiding 0/0 and inf/inf divisions for planar or mixed wavefronts.
-            c1 = safe_divide(1.0, rho_1_i)
-            c2 = safe_divide(1.0, rho_2_i)
-            ce = safe_divide(1.0, rho_e_i)
-            denominator = (1.0 + s_out * c1) * (1.0 + s_out * c2)
-            numerator = s_out * (1.0 + s_out * ce)
-            L_astigmatic = (  # ruff: ignore[non-lowercase-variable-in-function]
-                safe_divide(numerator, denominator) * sin_beta_0**2
-            )
-
-            if isinstance(resolved_tx_wf, WavefrontState):
-                L = L_astigmatic  # ruff: ignore[non-lowercase-variable-in-function]
-            else:
-                is_astigmatic = jnp.any(rho_s != rho_p)
-                L = jnp.where(is_astigmatic, L_astigmatic, L_spherical)  # ruff: ignore[non-lowercase-variable-in-function]
+    # Formulate L using curvatures kappa = 1/rho (McNamara Eq. 6.25), handling
+    # planar, spherical, astigmatic, and multi-bounce chains uniformly.
+    c1 = safe_divide(1.0, rho_1_i)
+    c2 = safe_divide(1.0, rho_2_i)
+    ce = safe_divide(1.0, rho_e_i)
+    denominator = (1.0 + s_after_arr * c1) * (1.0 + s_after_arr * c2)
+    numerator = s_after_arr * (1.0 + s_after_arr * ce)
+    L = safe_divide(numerator, denominator) * sin_beta_0_sq  # ruff: ignore[non-lowercase-variable-in-function]
 
     mat0_idx = jnp.take(mesh.face_materials, prim0, axis=0)
     matn_idx = jnp.take(mesh.face_materials, primn, axis=0)
@@ -1407,27 +1383,41 @@ class GeometricFieldSolver(AbstractFieldSolver):
         a_r = jnp.sum(u * e_field, axis=-1)
 
         s_tot = s.sum(axis=-2)[..., 0]
-        spreading_factor = solver.spreading_factor(
-            paths, mesh=mesh, wavefront_radii=wavefront_radii
-        )
         effective_wf = (
             wavefront_radii
             if wavefront_radii is not None
             else self._resolve_tx_wavefront_radii(paths)
         )
-        if isinstance(effective_wf, WavefrontState):
-            extra_distance = jnp.where(
-                jnp.all(effective_wf.is_planar, axis=-1),
-                0.0,
-                0.5 * (effective_wf.radii[..., 0] + effective_wf.radii[..., 1]),
+        pw = propagate_wavefront(paths, mesh, effective_wf)
+        if type(solver).spreading_factor is GeometricFieldSolver.spreading_factor:
+            spreading_factor = pw.spreading_factor
+        else:
+            spreading_factor = solver.spreading_factor(
+                paths, mesh=mesh, wavefront_radii=wavefront_radii
             )
+
+        # Apply Gouy phase advance (+pi/2 per caustic crossing under e^{+jwt}).
+        cdtype = jnp.result_type(a_r, jnp.complex64)
+        gouy_table = jnp.array([1.0 + 0j, 1j, -1.0 + 0j, -1j], dtype=cdtype)
+        gouy_phase = gouy_table[pw.caustic_crossings & 3]
+
+        if isinstance(effective_wf, WavefrontState):
+            is_spherical = (
+                (~effective_wf.is_planar[..., 0])
+                & (~effective_wf.is_planar[..., 1])
+                & (effective_wf.radii[..., 0] == effective_wf.radii[..., 1])
+            )
+            extra_distance = jnp.where(is_spherical, effective_wf.radii[..., 0], 0.0)
         else:
             radii = _wavefront_radii(effective_wf)
-            extra_distance = 0.5 * (radii[0] + radii[1]) if radii is not None else 0.0
+            if radii is not None:
+                extra_distance = jnp.where(radii[0] == radii[1], radii[0], 0.0)
+            else:
+                extra_distance = 0.0
         phase_val = -2.0 * jnp.pi * frequency * (s_tot + extra_distance) / c
         phase_shift = jax.lax.complex(jnp.cos(phase_val), jnp.sin(phase_val))
 
-        a_r = a_r * spreading_factor * phase_shift
+        a_r = a_r * spreading_factor * gouy_phase * phase_shift
         a = a_r * (wavelength / (4 * jnp.pi))
 
         return a * paths.mask
@@ -1492,75 +1482,10 @@ class GeometricFieldSolver(AbstractFieldSolver):
         Returns:
             The spreading factor for each path.
         """
-        path_segments = jnp.diff(paths.vertices, axis=-2)
-        _, s = normalize(path_segments, keepdims=True)
-        s = s[..., 0]
-        s_tot = s.sum(axis=-1)
         effective_wf = (
             wavefront_radii
             if wavefront_radii is not None
             else self._resolve_tx_wavefront_radii(paths)
         )
-        if isinstance(effective_wf, WavefrontState):
-            if mesh is not None:
-                return propagate_wavefront(paths, mesh, effective_wf).spreading_factor
-            is_planar_tx = jnp.all(effective_wf.is_planar, axis=-1)
-            rho_s = effective_wf.radii[..., 0]
-            rho_p = effective_wf.radii[..., 1]
-            return jnp.where(
-                is_planar_tx,
-                jnp.ones_like(s_tot),
-                safe_divide(1.0, jnp.sqrt((s_tot + rho_s) * (s_tot + rho_p))),
-            )
-
-        radii = _wavefront_radii(effective_wf)
-
-        if radii is None:
-            if paths.order == 0:
-                return jnp.ones_like(s_tot)
-
-            is_diffraction = paths.interaction_types == InteractionType.DIFFRACTION
-            has_diffraction = jnp.any(is_diffraction, axis=-1)
-
-            diffraction_index = jnp.argmax(is_diffraction, axis=-1)
-            segment_index = jnp.arange(s.shape[-1])
-            is_before = segment_index <= diffraction_index[..., None]
-            s_after = jnp.sum(jnp.where(~is_before, s, 0.0), axis=-1)
-
-            spreading_diffraction = safe_divide(1.0, jnp.sqrt(s_after))
-            spreading_go = jnp.ones_like(s_tot)
-
-            return jnp.where(has_diffraction, spreading_diffraction, spreading_go)
-
-        rho_s, rho_p = radii
-
-        if paths.order == 0:
-            return safe_divide(1.0, jnp.sqrt((s_tot + rho_s) * (s_tot + rho_p)))
-
-        is_diffraction = paths.interaction_types == InteractionType.DIFFRACTION
-        has_diffraction = jnp.any(is_diffraction, axis=-1)
-
-        diffraction_index = jnp.argmax(is_diffraction, axis=-1)
-        segment_index = jnp.arange(s.shape[-1])
-        is_before = segment_index <= diffraction_index[..., None]
-        s_prime = jnp.sum(jnp.where(is_before, s, 0.0), axis=-1) + rho_s
-        s_after = jnp.sum(jnp.where(~is_before, s, 0.0), axis=-1)
-
-        spreading_spherical = safe_divide(
-            1.0, jnp.sqrt(s_prime * s_after * (s_prime + s_after))
-        )
-        spreading_go = safe_divide(1.0, jnp.sqrt((s_tot + rho_s) * (s_tot + rho_p)))
-
-        is_astigmatic = jnp.any(rho_s != rho_p)
-        is_static_spherical = isinstance(effective_wf, (int, float))
-        if mesh is not None and not is_static_spherical:
-            pw = propagate_wavefront(paths, mesh, effective_wf)
-            spreading_astigmatic = pw.spreading_factor
-        else:
-            spreading_astigmatic = spreading_spherical
-
-        spreading_diff = jnp.where(
-            is_astigmatic, spreading_astigmatic, spreading_spherical
-        )
-
-        return jnp.where(has_diffraction, spreading_diff, spreading_go)
+        resolved_mesh = mesh if mesh is not None else Mesh.empty()
+        return propagate_wavefront(paths, resolved_mesh, effective_wf).spreading_factor

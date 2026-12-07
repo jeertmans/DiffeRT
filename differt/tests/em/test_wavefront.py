@@ -7,6 +7,7 @@ from differt.em import (
     InteractionType,
     PathWavefront,
     WavefrontState,
+    compute_received_fields,
     propagate_wavefront,
 )
 from differt.geometry import Mesh, TracedPaths
@@ -392,3 +393,40 @@ def test_propagate_wavefront_jit() -> None:
     jitted = jax.jit(propagate_wavefront)
     pw = jitted(paths, mesh, 0.0)
     chex.assert_trees_all_close(pw.spreading_factor, jnp.array([0.1]), rtol=1e-5)
+
+
+def test_caustic_crossings_gouy_phase_and_scattering_spreading() -> None:
+    # Converging spherical wavefront (rho = -5 m over 10 m) crosses 2 caustics -> (1j)^2 = -1
+    paths_los = TracedPaths(
+        vertices=jnp.array([[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]]),
+        objects=jnp.array([[-1, -1]]),
+        mask=jnp.array([True]),
+        interaction_types=jnp.empty((1, 0), dtype=int),
+    )
+    mesh = Mesh.empty()
+    pw = propagate_wavefront(paths_los, mesh, tx_wavefront=-5.0)
+    chex.assert_trees_all_equal(pw.caustic_crossings, jnp.array([2], dtype=jnp.int32))
+    chex.assert_trees_all_close(pw.spreading_factor, jnp.array([1.0 / 5.0]), rtol=1e-5)
+
+    # Compare Gouy sign against a diverging source with identical residual distance (s + rho = 5 m)
+    f_conv = compute_received_fields(paths_los, mesh, 1e9, tx_wavefront_radii=-5.0)
+    paths_5m = TracedPaths(
+        vertices=jnp.array([[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]]),
+        objects=jnp.array([[-1, -1]]),
+        mask=jnp.array([True]),
+        interaction_types=jnp.empty((1, 0), dtype=int),
+    )
+    f_div = compute_received_fields(paths_5m, mesh, 1e9, tx_wavefront_radii=0.0)
+    chex.assert_trees_all_close(f_conv, -f_div, rtol=1e-5)
+
+    # Scattering resets spreading to reciprocal 1 / (s1 * s2)
+    paths_scat = TracedPaths(
+        vertices=jnp.array([[[0.0, 0.0, 4.0], [0.0, 0.0, 0.0], [3.0, 0.0, 0.0]]]),
+        objects=jnp.array([[-1, 0, -1]]),
+        mask=jnp.array([True]),
+        interaction_types=jnp.array([[InteractionType.SCATTERING]]),
+    )
+    pw_scat = propagate_wavefront(paths_scat, mesh, tx_wavefront=0.0)
+    chex.assert_trees_all_close(
+        pw_scat.spreading_factor, jnp.array([1.0 / (4.0 * 3.0)]), rtol=1e-5
+    )

@@ -3,7 +3,7 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, ArrayLike, Bool, Float
+from jaxtyping import Array, ArrayLike, Bool, Float, Int
 
 from differt.geometry._mesh import Mesh
 from differt.geometry._paths import TracedPaths
@@ -216,7 +216,7 @@ class WavefrontState(eqx.Module):
             p2, 0.0, cos_alpha2**2 * c2
         )
 
-        is_planar_e = (p1 & p2) | (curv_e <= _CURVATURE_PLANAR_TOL)
+        is_planar_e = (p1 & p2) | (jnp.abs(curv_e) <= _CURVATURE_PLANAR_TOL)
         rho_e = jnp.where(is_planar_e, 0.0, safe_divide(1.0, curv_e))
 
         phi_d, _ = normalize(jnp.cross(k_out, e_hat))
@@ -250,10 +250,80 @@ class PathWavefront(eqx.Module):
     """The accumulated field amplitude spreading factor along each path."""
     segment_radii: Float[Array, "*batch num_segments 2"]
     """The principal radii at the start of each path segment."""
+    caustic_crossings: Int[Array, " *batch"] = eqx.field(
+        default_factory=lambda: jnp.asarray(0, dtype=jnp.int32)
+    )
+    """The number of caustic crossings along each path."""
+
+
+_SMALL_RADIUS_TOL = 1e-24
+
+
+def _safe_inv_sqrt(x: Float[Array, " *batch"]) -> Float[Array, " *batch"]:
+    """Compute ``1 / sqrt(|x|)`` safely with finite gradients at ``x == 0``.
+
+    Returns:
+        The safeguarded inverse square root of ``|x|``.
+    """
+    abs_x = jnp.abs(x)
+    is_small = abs_x <= _SMALL_RADIUS_TOL
+    safe_x = jnp.where(is_small, jnp.ones_like(abs_x), abs_x)
+    return jnp.where(is_small, jnp.zeros_like(abs_x), 1.0 / jnp.sqrt(safe_x))
+
+
+def _section_spread(
+    radii: Float[Array, "*batch 2"],
+    is_planar: Bool[Array, "*batch 2"],
+    is_diff: Bool[Array, " *batch"],
+    s_sec: Float[Array, " *batch"],
+) -> Float[Array, " *batch"]:
+    """Compute the amplitude spreading factor for one wavefront section.
+
+    Returns:
+        The amplitude spreading factor for the section.
+    """
+    r0 = radii[..., 0]
+    r1 = radii[..., 1]
+    p0 = is_planar[..., 0]
+    p1 = is_planar[..., 1]
+
+    f0_go = jnp.where(p0, jnp.ones_like(s_sec), _safe_inv_sqrt(r0 + s_sec))
+    f1_go = jnp.where(p1, jnp.ones_like(s_sec), _safe_inv_sqrt(r1 + s_sec))
+    spread_go = f0_go * f1_go
+
+    f0_diff = _safe_inv_sqrt(s_sec)
+    abs_r1 = jnp.abs(r1)
+    r1_small = abs_r1 <= _SMALL_RADIUS_TOL
+    sqrt_r1 = jnp.where(
+        r1_small,
+        jnp.zeros_like(abs_r1),
+        jnp.sqrt(jnp.where(r1_small, jnp.ones_like(abs_r1), abs_r1)),
+    )
+    f1_diff = jnp.where(p1, jnp.ones_like(s_sec), sqrt_r1 * _safe_inv_sqrt(r1 + s_sec))
+    spread_diff = f0_diff * f1_diff
+
+    return jnp.where(is_diff, spread_diff, spread_go)
+
+
+def _count_caustic_crossings(
+    state: WavefrontState,
+    seg_s: Float[Array, " *batch"],
+) -> Int[Array, " *batch"]:
+    """Count principal-axis caustic crossings along a free-space segment.
+
+    Returns:
+        Number of caustic crossings along the segment.
+    """
+    crossed = (
+        (~state.is_planar)
+        & (state.radii < 0.0)
+        & (state.radii + seg_s[..., None] > 0.0)
+    )
+    return jnp.sum(crossed, axis=-1, dtype=jnp.int32)
 
 
 @eqx.filter_jit
-def propagate_wavefront(
+def _propagate_wavefront_impl(
     paths: TracedPaths,
     mesh: Mesh,
     tx_wavefront: (
@@ -268,22 +338,13 @@ def propagate_wavefront(
         | WavefrontState
         | None
     ) = 0.0,
+    *,
+    has_diffraction: bool = True,
 ) -> PathWavefront:
-    r"""
-    Propagate the wavefront curvature state along the given traced paths.
-
-    Performs a scan along each path's segments and interaction bounces, transporting
-    principal radii and axes through free space, reflections, transmissions, and
-    diffractions.
-
-    Args:
-        paths: The traced paths.
-        mesh: The scene triangle mesh.
-        tx_wavefront: The transmitter wavefront curvature configuration.
+    """JIT-compiled core of :func:`propagate_wavefront`.
 
     Returns:
-        A :class:`PathWavefront` instance carrying the final state, per-bounce incident
-        curvatures, segment radii, and total spreading factor.
+        A :class:`PathWavefront` instance carrying the propagated wavefront state.
     """
     path_segments = jnp.diff(paths.vertices, axis=-2)
     k_hat, s = normalize(path_segments, keepdims=True)
@@ -296,13 +357,12 @@ def propagate_wavefront(
     if order == 0:
         s_0 = s[..., 0]
         final_state = state_0.propagate(s_0)
-        is_planar_all = jnp.all(state_0.is_planar, axis=-1)
-        rho_s = state_0.radii[..., 0]
-        rho_p = state_0.radii[..., 1]
-        spreading = jnp.where(
-            is_planar_all,
-            jnp.ones_like(s_0),
-            safe_divide(1.0, jnp.sqrt((s_0 + rho_s) * (s_0 + rho_p))),
+        caustics = _count_caustic_crossings(state_0, s_0)
+        spreading = _section_spread(
+            state_0.radii,
+            state_0.is_planar,
+            jnp.zeros(batch, dtype=bool),
+            s_0,
         )
         incident_radii = jnp.zeros((*batch, 0, 3), dtype=paths.vertices.dtype)
         segment_radii = state_0.radii[..., None, :]
@@ -311,33 +371,63 @@ def propagate_wavefront(
             incident_radii=incident_radii,
             spreading_factor=spreading,
             segment_radii=segment_radii,
+            caustic_crossings=caustics,
         )
 
-    n0_he, _, e_hat_he, _ = mesh._wedge_static_geometry()  # ruff: ignore[private-member-access]
-    obj_indices = jnp.clip(paths.objects[..., 1:-1], 0, mesh.num_triangles - 1)
-    face_normals = jnp.take(mesh.normals, obj_indices, axis=0)
+    e_hat_arr: Float[Array, "*batch order 3"] | None = None
+    n0_arr: Float[Array, "*batch order 3"] | None = None
+    if mesh.num_triangles == 0:
+        face_normals = jnp.broadcast_to(
+            jnp.array([0.0, 0.0, 1.0], dtype=paths.vertices.dtype),
+            (*batch, order, 3),
+        )
+        if has_diffraction:
+            e_hat_arr = jnp.broadcast_to(
+                jnp.array([1.0, 0.0, 0.0], dtype=paths.vertices.dtype),
+                (*batch, order, 3),
+            )
+            n0_arr = face_normals
+    else:
+        max_tri = max(mesh.num_triangles - 1, 0)
+        obj_indices = jnp.clip(paths.objects[..., 1:-1], 0, max_tri)
+        face_normals = jnp.take(mesh.normals, obj_indices, axis=0)
 
-    half_edge_idx = paths.objects[..., 1:-1]
-    prim0_idx = half_edge_idx // 3
-    local_edge_idx = half_edge_idx % 3
-    e_hat_arr = e_hat_he[prim0_idx, local_edge_idx]
-    n0_arr = n0_he[prim0_idx, local_edge_idx]
+        if has_diffraction:
+            n0_he, _, e_hat_he, _ = mesh._wedge_static_geometry()  # ruff: ignore[private-member-access]
+            max_he = max(3 * mesh.num_triangles - 1, 0)
+            half_edge_idx = jnp.clip(paths.objects[..., 1:-1], 0, max_he)
+            prim0_idx = half_edge_idx // 3
+            local_edge_idx = half_edge_idx % 3
+            e_hat_arr = e_hat_he[prim0_idx, local_edge_idx]
+            n0_arr = n0_he[prim0_idx, local_edge_idx]
 
     seg_radii_list = [state_0.radii]
     inc_radii_list = []
 
+    accum_spreading = jnp.ones(batch, dtype=paths.vertices.dtype)
+    caustics = _count_caustic_crossings(state_0, s[..., 0])
+    sec_radii = state_0.radii
+    sec_planar = state_0.is_planar
+    sec_is_diff = jnp.zeros(batch, dtype=bool)
+    sec_s = s[..., 0]
+
     curr_state = state_0.propagate(s[..., 0])
+    zero_inc_radii = jnp.zeros((*batch, 3), dtype=paths.vertices.dtype)
 
     for j in range(order):
         kind = paths.interaction_types[..., j]
         k_in_j = k_hat[..., j, :]
         k_out_j = k_hat[..., j + 1, :]
         norm_j = face_normals[..., j, :]
-        edge_j = e_hat_arr[..., j, :]
-        n0_j = n0_arr[..., j, :]
 
         refl_state = curr_state.reflect(norm_j)
-        diff_state, inc_radii_j = curr_state.diffract(k_in_j, k_out_j, edge_j, n0_j)
+        if has_diffraction and e_hat_arr is not None and n0_arr is not None:
+            diff_state, inc_radii_j = curr_state.diffract(
+                k_in_j, k_out_j, e_hat_arr[..., j, :], n0_arr[..., j, :]
+            )
+        else:
+            diff_state = curr_state
+            inc_radii_j = zero_inc_radii
         inc_radii_list.append(inc_radii_j)
 
         # Map InteractionType values [-1, 0, 1, 2, 3, 4] to branch index [0..5]:
@@ -383,65 +473,73 @@ def propagate_wavefront(
             radii=new_radii, axes=new_axes, is_planar=new_is_planar
         )
         seg_radii_list.append(out_state.radii)
+
+        is_diff_j = kind == InteractionType.DIFFRACTION
+        is_scat_j = kind == InteractionType.SCATTERING
+        is_reset = is_diff_j | is_scat_j
+        finished_spread = _section_spread(sec_radii, sec_planar, sec_is_diff, sec_s)
+        accum_spreading = jnp.where(
+            is_reset, accum_spreading * finished_spread, accum_spreading
+        )
+        sec_radii = jnp.where(is_reset[..., None], out_state.radii, sec_radii)
+        sec_planar = jnp.where(is_reset[..., None], out_state.is_planar, sec_planar)
+        sec_is_diff = jnp.where(is_reset, is_diff_j, sec_is_diff)
+        sec_s = jnp.where(is_reset, s[..., j + 1], sec_s + s[..., j + 1])
+
+        caustics = caustics + _count_caustic_crossings(out_state, s[..., j + 1])
         curr_state = out_state.propagate(s[..., j + 1])
 
     final_state = curr_state
     segment_radii = jnp.stack(seg_radii_list, axis=-2)
     incident_radii = jnp.stack(inc_radii_list, axis=-2)
-
-    s_tot = jnp.sum(s, axis=-1)
-    is_planar_tx = jnp.all(state_0.is_planar, axis=-1)
-    rho_s = state_0.radii[..., 0]
-    rho_p = state_0.radii[..., 1]
-
-    spreading_go = jnp.where(
-        is_planar_tx,
-        jnp.ones_like(s_tot),
-        safe_divide(1.0, jnp.sqrt((s_tot + rho_s) * (s_tot + rho_p))),
+    spreading = accum_spreading * _section_spread(
+        sec_radii, sec_planar, sec_is_diff, sec_s
     )
-
-    is_diffraction = paths.interaction_types == InteractionType.DIFFRACTION
-    has_diffraction = jnp.any(is_diffraction, axis=-1)
-
-    diff_idx = jnp.argmax(is_diffraction, axis=-1)
-    seg_idx = jnp.arange(s.shape[-1])
-    is_after = seg_idx > diff_idx[..., None]
-    s_after = jnp.sum(jnp.where(is_after, s, 0.0), axis=-1)
-
-    rho_1_i = jnp.take_along_axis(incident_radii[..., 0], diff_idx[..., None], axis=-1)[
-        ..., 0
-    ]
-    rho_2_i = jnp.take_along_axis(incident_radii[..., 1], diff_idx[..., None], axis=-1)[
-        ..., 0
-    ]
-    rho_e_i = jnp.take_along_axis(incident_radii[..., 2], diff_idx[..., None], axis=-1)[
-        ..., 0
-    ]
-
-    rho_1_safe = jnp.where(is_planar_tx, 1.0, rho_1_i)
-    rho_2_safe = jnp.where(is_planar_tx, 1.0, rho_2_i)
-    rho_e_safe = jnp.where(is_planar_tx, 1.0, rho_e_i)
-
-    denom = (
-        jnp.maximum(rho_1_safe, 1e-12)
-        * jnp.maximum(rho_2_safe, 1e-12)
-        * jnp.maximum(s_after, 1e-12)
-        * jnp.maximum(rho_e_safe + s_after, 1e-12)
-    )
-    spreading_diff_astigmatic = safe_divide(
-        jnp.sqrt(jnp.maximum(rho_e_safe, 1e-12)),
-        jnp.sqrt(denom),
-    )
-    spreading_diff_planar = safe_divide(1.0, jnp.sqrt(s_after))
-    spreading_diff = jnp.where(
-        is_planar_tx, spreading_diff_planar, spreading_diff_astigmatic
-    )
-
-    spreading = jnp.where(has_diffraction, spreading_diff, spreading_go)
 
     return PathWavefront(
         state=final_state,
         incident_radii=incident_radii,
         spreading_factor=spreading,
         segment_radii=segment_radii,
+        caustic_crossings=caustics,
+    )
+
+
+def propagate_wavefront(
+    paths: TracedPaths,
+    mesh: Mesh,
+    tx_wavefront: (
+        Float[ArrayLike, "*#batch"]
+        | tuple[Float[ArrayLike, "*#batch"], Float[ArrayLike, "*#batch"]]
+        | tuple[
+            Float[ArrayLike, "*#batch"],
+            Float[ArrayLike, "*#batch 3"],
+            Float[ArrayLike, "*#batch"],
+            Float[ArrayLike, "*#batch 3"],
+        ]
+        | WavefrontState
+        | None
+    ) = 0.0,
+) -> PathWavefront:
+    r"""
+    Propagate the wavefront curvature state along the given traced paths.
+
+    Performs a scan along each path's segments and interaction bounces, transporting
+    principal radii and axes through free space, reflections, transmissions, and
+    diffractions.
+
+    Args:
+        paths: The traced paths.
+        mesh: The scene triangle mesh.
+        tx_wavefront: The transmitter wavefront curvature configuration.
+
+    Returns:
+        A :class:`PathWavefront` instance carrying the final state, per-bounce incident
+        curvatures, segment radii, and total spreading factor.
+    """
+    return _propagate_wavefront_impl(
+        paths,
+        mesh,
+        tx_wavefront,
+        has_diffraction=True,
     )
