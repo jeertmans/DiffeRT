@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-chore)=
+### Chore
+
+- Fixed ray-tracing and training benchmark workloads and skipped duplicate manual warmup calls when `--benchmark-disable` is active (by <gh-user:jeertmans>, in <gh-pr:577>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 

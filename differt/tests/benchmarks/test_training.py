@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import optax
 import pytest
 from equinox import nn
-from jaxtyping import Array, Float, PRNGKeyArray, PyTree
+from jaxtyping import Array, Bool, Float, PRNGKeyArray, PyTree
 from pytest_codspeed import BenchmarkFixture
 
 from differt.geometry import Scene, TracedPaths
@@ -74,16 +74,23 @@ class LOSModel(eqx.Module):
         )
         self.logits = nn.Linear(num_embeds * 3, "scalar", key=key_logits)
 
-    def __call__(
+    def embed_scene(
         self,
         triangle_vertices: Float[Array, "num_triangles 3 3"],
+        active_triangles: Bool[Array, " num_triangles"] | None = None,
+    ) -> Float[Array, " num_embeds"]:
+        """Encode the active triangles of a scene into a fixed-size embedding."""
+        # [num_triangles 3 num_embeds] -> [num_triangles num_embeds]
+        tri_embeds = jax.vmap(jax.vmap(self.embeds))(triangle_vertices).mean(axis=1)
+        if active_triangles is not None:
+            tri_embeds = jnp.where(active_triangles[:, None], tri_embeds, 0.0)
+        return tri_embeds.sum(axis=0)
+
+    def __call__(
+        self,
+        scene_embeds: Float[Array, " num_embeds"],
         path_vertices: Float[Array, "2 3"],
     ) -> Float[Array, ""]:
-        # [num_triangles 3 num_embeds] -> [num_triangles num_embeds] -> [num_embeds]
-        scene_embeds = (
-            jax.vmap(jax.vmap(self.embeds))(triangle_vertices).mean(axis=1).sum(axis=0)
-        )
-
         # [2 num_embeds] -> [2*num_embeds]
         path_embeds = jax.vmap(self.embeds)(path_vertices).reshape(-1)
 
@@ -91,16 +98,16 @@ class LOSModel(eqx.Module):
         return jax.nn.sigmoid(logits)
 
 
-@eqx.filter_jit(donate="all-except-first")
 def loss(model: LOSModel, scene: Scene) -> Float[Array, ""]:
     paths = scene.trace_paths(order=0, solver="exhaustive")
     assert isinstance(paths, TracedPaths)
+    scene_embeds = model.embed_scene(scene.mesh.triangle_vertices, scene.mesh.mask)
     f = model
 
     for _ in range(paths.vertices.ndim - 2):
         f = jax.vmap(f, in_axes=(None, 0))
 
-    pred = f(scene.mesh.triangle_vertices, paths.vertices)
+    pred = f(scene_embeds, paths.vertices)
 
     assert paths.mask is not None
     return jnp.mean((pred - paths.mask.astype(pred.dtype)) ** 2)
@@ -144,6 +151,7 @@ def test_train_step(
     def bench_fun() -> PyTree:
         return next(iterator)
 
-    bench_fun()
+    if not getattr(benchmark, "disabled", False):
+        bench_fun()
 
     benchmark(bench_fun)

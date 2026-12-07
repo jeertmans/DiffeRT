@@ -1,12 +1,14 @@
+import dataclasses
 from typing import Literal
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import pytest
-from jaxtyping import Array, PRNGKeyArray
+from jaxtyping import Array, Bool, Complex, Float, Int, PRNGKeyArray
 from pytest_codspeed import BenchmarkFixture
 
+from differt.em import compute_received_fields
 from differt.geometry import (
     ExhaustivePathTracer,
     HybridPathTracer,
@@ -49,7 +51,8 @@ def test_image_method(
             setup.mirror_normals,
         )
 
-    bench_fun()
+    if not getattr(benchmark, "disabled", False):
+        bench_fun()
 
     benchmark(bench_fun)
 
@@ -70,7 +73,8 @@ def test_fermat(
             setup.mirror_normals,
         )
 
-    bench_fun()
+    if not getattr(benchmark, "disabled", False):
+        bench_fun()
 
     benchmark(bench_fun)
 
@@ -96,7 +100,8 @@ def test_ray_intersect_any_triangle(
             active_triangles=scene.mesh.mask,
         )
 
-    bench_fun()
+    if not getattr(benchmark, "disabled", False):
+        bench_fun()
 
     benchmark(bench_fun)
 
@@ -118,7 +123,8 @@ def test_transmitter_visibility(
             num_rays=10_000,  # TODO: increase this number once the implementation is faster / uses less memory
         )
 
-    bench_fun()
+    if not getattr(benchmark, "disabled", False):
+        bench_fun()
 
     benchmark(bench_fun)
 
@@ -144,7 +150,8 @@ def test_first_triangle_hit_by_ray(
             active_triangles=scene.mesh.mask,
         )
 
-    bench_fun()
+    if not getattr(benchmark, "disabled", False):
+        bench_fun()
 
     benchmark(bench_fun)
 
@@ -202,6 +209,74 @@ def test_trace_paths(
             num_valid_paths += paths.num_valid_paths
         return num_valid_paths
 
-    bench_fun()
+    if not getattr(benchmark, "disabled", False):
+        bench_fun()
 
+    benchmark(bench_fun)
+
+
+@pytest.mark.benchmark(group="mesh_warp_queries")
+def test_mesh_ray_intersect_any_triangle(
+    bench_scene: Scene,
+    benchmark: BenchmarkFixture,
+    key: PRNGKeyArray,
+) -> None:
+    scene = random_scene(bench_scene, key=key)
+    ray_origins = scene.transmitters
+    ray_directions = fibonacci_lattice(10_000)
+
+    def bench_fun() -> Bool[Array, " *batch"]:
+        return jax.block_until_ready(
+            scene.mesh.ray_intersect_any_triangle(ray_origins, ray_directions)
+        )
+
+    if not getattr(benchmark, "disabled", False):
+        bench_fun()
+    benchmark(bench_fun)
+
+
+@pytest.mark.benchmark(group="mesh_warp_queries")
+def test_mesh_first_triangle_hit_by_ray(
+    bench_scene: Scene,
+    benchmark: BenchmarkFixture,
+    key: PRNGKeyArray,
+) -> None:
+    scene = random_scene(bench_scene, key=key)
+    ray_origins = scene.transmitters
+    ray_directions = fibonacci_lattice(10_000)
+
+    def bench_fun() -> tuple[Int[Array, " *batch"], Float[Array, " *batch"]]:
+        return jax.block_until_ready(
+            scene.mesh.first_triangle_hit_by_ray(ray_origins, ray_directions)
+        )
+
+    if not getattr(benchmark, "disabled", False):
+        bench_fun()
+    benchmark(bench_fun)
+
+
+@pytest.mark.benchmark(group="compute_received_fields")
+def test_compute_received_fields(
+    bench_scene: Scene,
+    benchmark: BenchmarkFixture,
+    key: PRNGKeyArray,
+) -> None:
+    scene = random_scene(bench_scene.set_assume_quads(), key=key)
+    mat_names = tuple(
+        m if m.startswith("itu_") else f"itu_{m.lower()}"
+        for m in scene.mesh.material_names
+    )
+    scene = eqx.tree_at(
+        lambda s: s.mesh,
+        scene,
+        dataclasses.replace(scene.mesh, material_names=mat_names),
+    )
+    paths = scene.trace_paths(order=1, solver=HybridPathTracer(num_rays=10_000))
+    assert isinstance(paths, TracedPaths)
+
+    def bench_fun() -> Complex[Array, " *batch"]:
+        return jax.block_until_ready(compute_received_fields(paths, scene.mesh, 3.5e9))
+
+    if not getattr(benchmark, "disabled", False):
+        bench_fun()
     benchmark(bench_fun)
