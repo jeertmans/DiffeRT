@@ -84,29 +84,31 @@ def hash_int(x: wp.uint32) -> wp.uint32:  # pragma: no cover
 @wp.kernel
 def _compute_tx_mlm_kernel(
     mesh_id: wp.uint64,
-    ray_origins: wp.array(dtype=wp.vec3, ndim=2),
+    ray_origins: wp.array[wp.vec3],
     ray_directions: wp.array(dtype=wp.vec3, ndim=2),
+    bounds_and_height: wp.array[wp.float32],
     dim_x: int,
     dim_y: int,
     max_order: int,
     min_order: int,
     assume_quads: bool,
-    receiver_height: float,
-    min_x: float,
-    max_x: float,
-    min_y: float,
-    max_y: float,
     output: wp.array3d[wp.uint32],
 ) -> None:  # pragma: no cover
     itx, iray = wp.tid()
 
-    current_origin = ray_origins[itx, iray]
+    current_origin = ray_origins[itx]
     current_direction = ray_directions[itx, iray]
     ray_hash = _C_MAGIC_3
 
+    receiver_height = bounds_and_height[0]
+    min_x = bounds_and_height[1]
+    max_x = bounds_and_height[2]
+    min_y = bounds_and_height[3]
+    max_y = bounds_and_height[4]
+
     epsilon = wp.float32(1e-4)
-    dx = (wp.float32(max_x) - wp.float32(min_x)) / wp.float32(dim_x)
-    dy = (wp.float32(max_y) - wp.float32(min_y)) / wp.float32(dim_y)
+    dx = (max_x - min_x) / wp.float32(dim_x)
+    dy = (max_y - min_y) / wp.float32(dim_y)
 
     for t in range(max_order + 1):
         # Query closest hit along the ray
@@ -116,14 +118,12 @@ def _compute_tx_mlm_kernel(
 
         res = wp.mesh_query_ray(mesh_id, query_origin, current_direction, wp.inf)
 
-        # Distance to closest triangle hit (if any)
-        t_hit = wp.inf
-        if res.result:
-            t_hit = res.t + epsilon if t > 0 else res.t
+        # Distance from query_origin to closest triangle hit (if any)
+        t_hit = res.t if res.result else wp.inf
 
         # Intersection with the receiver plane z = receiver_height
         if wp.abs(current_direction[2]) > wp.float32(1e-6):
-            u = (wp.float32(receiver_height) - query_origin[2]) / current_direction[2]
+            u = (receiver_height - query_origin[2]) / current_direction[2]
 
             # Intersection point P
             P = query_origin + current_direction * u  # ruff: ignore[non-lowercase-variable-in-function]
@@ -131,21 +131,23 @@ def _compute_tx_mlm_kernel(
             # Check if intersection is valid and unobstructed
             if u > wp.float32(0.0) and u < t_hit:  # ruff: ignore[collapsible-if]
                 if t >= min_order and (
-                    P[0] >= wp.float32(min_x)
-                    and P[0] <= wp.float32(max_x)
-                    and P[1] >= wp.float32(min_y)
-                    and P[1] <= wp.float32(max_y)
+                    P[0] >= min_x and P[0] <= max_x and P[1] >= min_y and P[1] <= max_y
                 ):
                     # It hit the receiver grid!
-                    ix = wp.int32(wp.floor((P[0] - wp.float32(min_x)) / dx))
-                    iy = wp.int32(wp.floor((P[1] - wp.float32(min_y)) / dy))
+                    ix = wp.int32(wp.floor((P[0] - min_x) / dx))
+                    iy = wp.int32(wp.floor((P[1] - min_y) / dy))
 
                     # Clip to bounds
                     ix = wp.clamp(ix, wp.int32(0), wp.int32(dim_x - 1))
                     iy = wp.clamp(iy, wp.int32(0), wp.int32(dim_y - 1))
 
-                    # Add path hash to cell
-                    wp.atomic_or(output, itx, ix, iy, ray_hash)
+                    # Map path hash to a sparse 2-bit Bloom signature so
+                    # atomic_or stays idempotent without rapidly saturating to 0xFFFFFFFF.
+                    h = hash_int(ray_hash)
+                    sig = (wp.uint32(1) << (h & wp.uint32(31))) | (
+                        wp.uint32(1) << ((h >> wp.uint32(5)) & wp.uint32(31))
+                    )
+                    wp.atomic_or(output, itx, ix, iy, sig)
 
         # If the ray hit a triangle, we bounce it
         if res.result:
@@ -177,19 +179,15 @@ def _compute_tx_mlm_kernel(
 def _compute_tx_mlm_func(
     mesh_points: wp.array[wp.vec3],
     mesh_indices: wp.array[wp.int32],
-    ray_origins: wp.array(dtype=wp.vec3, ndim=2),
+    ray_origins: wp.array[wp.vec3],
     ray_directions: wp.array(dtype=wp.vec3, ndim=2),
+    bounds_and_height: wp.array[wp.float32],
     dim_x: int,
     dim_y: int,
     num_rays: int,
     max_order: int,
     min_order: int,
     assume_quads: bool,
-    receiver_height: float,
-    min_x: float,
-    max_x: float,
-    min_y: float,
-    max_y: float,
     output: wp.array(dtype=wp.uint32, ndim=3),
 ) -> None:
     _ensure_warp_init()
@@ -204,25 +202,21 @@ def _compute_tx_mlm_func(
         dim=(num_tx, num_rays),
         inputs=[
             wp_mesh.id,
-            _Batched(ray_origins, axis=1),
+            ray_origins,
             _Batched(ray_directions, axis=1),
+            bounds_and_height,
             dim_x,
             dim_y,
             max_order,
             min_order,
             assume_quads,
-            receiver_height,
-            min_x,
-            max_x,
-            min_y,
-            max_y,
         ],
         # 'output' has shape '(num_tx, dim_x, dim_y)', unrelated to
         # 'num_rays': every chunk safely shares the same, whole array, and
         # writes to it via 'wp.atomic_or', which is safe under concurrent
         # writes regardless of how the ray axis is chunked.
         outputs=[output],
-        device=ray_origins.device,
+        device=ray_directions.device,
         chunk_axis=1,
     )
 
@@ -232,57 +226,60 @@ def _compute_tx_mlm_func(
 def _compute_tx_mlm(
     tx: Float[Array, "num_tx 3"],
     mesh: Mesh,
+    bounds_and_height: Float[Array, "5"],
     max_order: int,
     min_order: int,
     assume_quads: bool,
     dim_x: int,
     dim_y: int,
     num_rays: int,
-    receiver_height: float,
-    min_x: float,
-    max_x: float,
-    min_y: float,
-    max_y: float,
 ) -> Uint[Array, "num_tx dim_x dim_y"]:
+    _ensure_warp_init()
     # Prepare arrays
     points = mesh.vertices
     indices = mesh.triangles
 
     world_vertices = mesh.triangle_vertices.reshape(-1, 3)
 
-    if mesh.mask is not None:
-        active_vertices = jnp.repeat(mesh.mask, 3, axis=0)
-        indices = jnp.where(mesh.mask[:, None], indices, 0)
+    effective_mask = mesh._effective_mask()  # ruff: ignore[private-member-access]
+    if effective_mask is not None:
+        active_vertices = jnp.repeat(effective_mask, 3, axis=0)
+        indices = jnp.where(effective_mask[:, None], indices, 0)
     else:
         active_vertices = None
 
+    receiver_height, min_x, max_x, min_y, max_y = (
+        bounds_and_height[0],
+        bounds_and_height[1],
+        bounds_and_height[2],
+        bounds_and_height[3],
+        bounds_and_height[4],
+    )
+
     # Include the 4 corner points of the receiver plane to expand viewing frustum
-    corners = jnp.array([
-        [min_x, min_y, receiver_height],
-        [max_x, min_y, receiver_height],
-        [max_x, max_y, receiver_height],
-        [min_x, max_y, receiver_height],
-    ])
+    corners = jnp.stack(
+        (
+            jnp.stack((min_x, min_y, receiver_height)),
+            jnp.stack((max_x, min_y, receiver_height)),
+            jnp.stack((max_x, max_y, receiver_height)),
+            jnp.stack((min_x, max_y, receiver_height)),
+        ),
+        axis=0,
+    ).astype(world_vertices.dtype)
     world_vertices = jnp.concatenate((world_vertices, corners), axis=0)
     if active_vertices is not None:
         active_vertices = jnp.concatenate(
             (active_vertices, jnp.ones(4, dtype=bool)), axis=0
         )
 
-    def gen_rays(
-        t: Float[Array, "3"],
-    ) -> tuple[Float[Array, "num_rays 3"], Float[Array, "num_rays 3"]]:
+    def gen_ray_directions(t: Float[Array, "3"]) -> Float[Array, "num_rays 3"]:
         f = viewing_frustum(t, world_vertices, active_vertices=active_vertices)
-        f = f.at[1, 1].set(jnp.pi)  # TODO: fixme
-        origins = jnp.repeat(t[None, :], num_rays, axis=0)
-        directions = fibonacci_lattice(num_rays, frustum=f)
-        return origins, directions
+        f = f.at[1, 1].set(jnp.pi)
+        return fibonacci_lattice(num_rays, frustum=f)
 
-    ray_origins, ray_directions = jax.vmap(gen_rays)(tx)
+    ray_directions = jax.vmap(gen_ray_directions)(tx)
 
-    num_tx = ray_origins.shape[0]
-
-    _ensure_warp_init()
+    num_tx = tx.shape[0]
 
     return wp.jax_callable(
         _compute_tx_mlm_func,
@@ -291,19 +288,15 @@ def _compute_tx_mlm(
     )(
         points.astype(jnp.float32),
         indices.astype(jnp.int32).ravel(),
-        ray_origins.astype(jnp.float32),
+        tx.astype(jnp.float32),
         ray_directions.astype(jnp.float32),
+        bounds_and_height.astype(jnp.float32),
         dim_x,
         dim_y,
         num_rays,
         max_order,
         min_order,
         assume_quads,
-        receiver_height,
-        min_x,
-        max_x,
-        min_y,
-        max_y,
     )[0]
 
 
@@ -1120,32 +1113,31 @@ class Scene(eqx.Module):
         tx_shape = self.transmitters.shape[:-1]
         tx_flat = jax.lax.stop_gradient(self.transmitters).reshape(-1, 3)
         if height is not None:
-            receiver_height = height
+            receiver_height = jnp.asarray(height, dtype=jnp.float32)
         elif self.receivers.size > 0:
-            receiver_height = float(self.receivers.reshape(-1, 3)[0, 2])
+            receiver_height = self.receivers.reshape(-1, 3)[0, 2].astype(jnp.float32)
         else:
-            receiver_height = 1.5
+            receiver_height = jnp.asarray(1.5, dtype=jnp.float32)
 
-        bbox = self.mesh.bounding_box
-        min_x = float(bbox[0, 0])
-        max_x = float(bbox[1, 0])
-        min_y = float(bbox[0, 1])
-        max_y = float(bbox[1, 1])
+        bbox = self.mesh.bounding_box.astype(jnp.float32)
+        bounds_and_height = jnp.stack((
+            receiver_height,
+            bbox[0, 0],
+            bbox[1, 0],
+            bbox[0, 1],
+            bbox[1, 1],
+        ))
 
         out = _compute_tx_mlm(
             tx_flat,
             self.mesh,
+            bounds_and_height=bounds_and_height,
             max_order=max_order,
             min_order=min_order,
             assume_quads=self.mesh.assume_quads,
             dim_x=dim_x,
             dim_y=dim_y,
             num_rays=num_rays,
-            receiver_height=receiver_height,
-            min_x=min_x,
-            max_x=max_x,
-            min_y=min_y,
-            max_y=max_y,
         )
 
         res = out.reshape(*tx_shape, dim_x, dim_y)
