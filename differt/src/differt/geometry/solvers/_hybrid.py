@@ -95,15 +95,9 @@ class HybridPathTracer(AbstractPathTracer):
     ) -> tuple[DiGraph, int, int, InteractionSites]:
         """Build the visibility-pruned graph used to enumerate path candidates.
 
-        Shared by :meth:`_generate_path_candidates_for_one_order` and
-        :meth:`generate_path_candidates_chunks_iter`, which only diverge on
-        how they walk the resulting graph (:meth:`~differt_core.geometry.CompleteGraph.all_paths_array`
-        vs. :meth:`~differt_core.geometry.CompleteGraph.all_paths_array_chunks`).
-
-        A DIFFRACTION site (half-edge) is considered visible from a vertex
-        iff either of its two adjacent triangles is (a conservative
-        over-approximation: it never prunes away a half-edge that might
-        actually be reachable).
+        Compacts valid active interaction sites *before* constructing the
+        :class:`~differt_core.geometry.DiGraph`, and batches transmitter and
+        receiver visibility into a single BVH query pass.
 
         Args:
             scene: The scene.
@@ -119,7 +113,32 @@ class HybridPathTracer(AbstractPathTracer):
         mesh = scene.mesh
 
         sites = build_interaction_sites(mesh, allowed_interactions)
-        graph = CompleteGraph(sites.kind.shape[0])
+
+        # Compact valid/active sites BEFORE building the O(N^2) DiGraph so
+        # non-diffracting half-edges and masked triangles never bloat memory.
+        needs_diffraction_filter = InteractionType.DIFFRACTION in allowed_interactions
+        needs_mask_filter = mesh.mask is not None
+        drop_all_diffraction = (
+            needs_diffraction_filter
+            and self.max_diffractions is not None
+            and self.max_diffractions <= 0
+        )
+
+        if needs_diffraction_filter or needs_mask_filter:
+            valid = (
+                interaction_sites_valid_mask(mesh, sites)
+                if needs_diffraction_filter
+                else jnp.ones(sites.kind.shape[0], dtype=bool)
+            )
+            if drop_all_diffraction:
+                valid = valid & (sites.kind != InteractionType.DIFFRACTION)
+            if needs_mask_filter:
+                valid = valid & interaction_sites_mesh_mask(mesh, sites)
+            active_idx = jnp.asarray(np.flatnonzero(np.asarray(valid)), dtype=jnp.int32)
+            sites = InteractionSites(
+                kind=sites.kind[active_idx],
+                primitive=sites.primitive[active_idx],
+            )
 
         # Batch TX and RX visibility into a single Warp BVH build/launch.
         num_tx = tx_vertices.shape[0]
@@ -141,10 +160,17 @@ class HybridPathTracer(AbstractPathTracer):
 
         surface_indices = sites.primitive // 2 if mesh.assume_quads else sites.primitive
         safe_surface_indices = jnp.where(is_diffraction, 0, surface_indices)
-        surface_visible_from_tx = quad_visible_from_tx[safe_surface_indices]
-        surface_visible_from_rx = quad_visible_from_rx[safe_surface_indices]
+        if quad_visible_from_tx.shape[0] > 0:
+            surface_visible_from_tx = quad_visible_from_tx[safe_surface_indices]
+            surface_visible_from_rx = quad_visible_from_rx[safe_surface_indices]
+        else:
+            surface_visible_from_tx = jnp.zeros(sites.kind.shape[0], dtype=bool)
+            surface_visible_from_rx = jnp.zeros(sites.kind.shape[0], dtype=bool)
 
-        if InteractionType.DIFFRACTION in allowed_interactions:
+        if (
+            InteractionType.DIFFRACTION in allowed_interactions
+            and mesh.num_triangles > 0
+        ):
             _, _, _, primn = mesh._wedge_static_geometry()  # ruff: ignore[private-member-access]
             primn = primn.ravel()
             prim0 = jnp.arange(mesh.num_triangles).repeat(3)
@@ -169,43 +195,46 @@ class HybridPathTracer(AbstractPathTracer):
             visible_from_tx = surface_visible_from_tx
             visible_from_rx = surface_visible_from_rx
 
-        graph = DiGraph.from_complete_graph(graph)
+        graph = DiGraph.from_complete_graph(CompleteGraph(sites.kind.shape[0]))
         from_, to = graph.insert_from_and_to_nodes(
             from_adjacency=np.asarray(visible_from_tx),
             to_adjacency=np.asarray(visible_from_rx),
         )
 
-        # Only touch 'Mesh.diffraction_edges_mask' (which triggers a vertex
-        # dedup + non-manifold-edge check) when DIFFRACTION is actually
-        # allowed -- not needed otherwise, exactly as before.
-        needs_diffraction_filter = InteractionType.DIFFRACTION in allowed_interactions
-        needs_mask_filter = mesh.mask is not None
-
-        if needs_diffraction_filter or needs_mask_filter:
-            valid = (
-                interaction_sites_valid_mask(mesh, sites)
-                if needs_diffraction_filter
-                else jnp.ones(sites.kind.shape[0], dtype=bool)
-            )
-            if needs_mask_filter:
-                valid = valid & interaction_sites_mesh_mask(mesh, sites)
-            graph.filter_by_mask(np.asarray(valid), fast_mode=True)
-
         return graph, from_, to, sites
+
+    def _build_candidate_graph(
+        self,
+        scene: "Scene",
+        allowed_interactions: "frozenset[InteractionType]",
+    ) -> tuple[DiGraph, int, int, InteractionSites]:
+        """Build the shared visibility graph for multi-order enumeration.
+
+        Returns:
+            A tuple ``(graph, from_node, to_node, interaction_sites)``.
+        """
+        return self._build_visibility_graph(scene, allowed_interactions)
 
     def _generate_path_candidates_for_one_order(
         self,
         scene: "Scene",
         order: int,
         allowed_interactions: "frozenset[InteractionType]",
+        *,
+        graph_data: tuple[DiGraph, int, int, InteractionSites] | None = None,
     ) -> tuple[
         Int[Array, "num_candidates order"],
         Int[Array, "num_candidates order"],
     ]:
         from differt.em import InteractionType  # ruff: ignore[import-outside-top-level]
 
-        graph, from_, to, sites = self._build_visibility_graph(
-            scene, allowed_interactions
+        if order == 0:
+            return jnp.empty((1, 0), dtype=int), jnp.empty((1, 0), dtype=jnp.int32)
+
+        graph, from_, to, sites = (
+            self._build_visibility_graph(scene, allowed_interactions)
+            if graph_data is None
+            else graph_data
         )
 
         site_candidates = jnp.asarray(
@@ -223,6 +252,7 @@ class HybridPathTracer(AbstractPathTracer):
 
         if (
             self.max_diffractions is not None
+            and self.max_diffractions > 0
             and InteractionType.DIFFRACTION in allowed_interactions
         ):
             num_diffractions = jnp.sum(

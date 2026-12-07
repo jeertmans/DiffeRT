@@ -87,10 +87,10 @@ class ExhaustivePathTracer(AbstractPathTracer):
     ) -> tuple[CompleteGraph | DiGraph, int, int, InteractionSites]:
         """Build the (optionally mask-filtered) graph used to enumerate path candidates.
 
-        Shared by :meth:`_generate_path_candidates_for_one_order` and
-        :meth:`generate_path_candidates_chunks_iter`, which only diverge on
-        how they walk the resulting graph (:meth:`~differt_core.geometry.CompleteGraph.all_paths_array`
-        vs. :meth:`~differt_core.geometry.CompleteGraph.all_paths_array_chunks`).
+        Compacts structurally valid / active interaction sites *before*
+        constructing the graph so masked triangles and non-diffracting
+        half-edges never inflate graph size or require allocating a dense
+        :class:`~differt_core.geometry.DiGraph`.
 
         Args:
             scene: The scene.
@@ -102,15 +102,15 @@ class ExhaustivePathTracer(AbstractPathTracer):
         from differt.em import InteractionType  # ruff: ignore[import-outside-top-level]
 
         sites = build_interaction_sites(scene.mesh, allowed_interactions)
-        graph = CompleteGraph(sites.kind.shape[0])
 
-        # Structurally-invalid half-edge slots (not actual diffraction
-        # edges) must always be excluded when DIFFRACTION is allowed;
-        # mesh-mask filtering of the other sites remains opt-in, exactly
-        # as it was for plain triangle indices.
         needs_diffraction_filter = InteractionType.DIFFRACTION in allowed_interactions
         needs_mask_filter = (
             self.disconnect_inactive_triangles and scene.mesh.mask is not None
+        )
+        drop_all_diffraction = (
+            needs_diffraction_filter
+            and self.max_diffractions is not None
+            and self.max_diffractions <= 0
         )
 
         if needs_diffraction_filter or needs_mask_filter:
@@ -119,30 +119,56 @@ class ExhaustivePathTracer(AbstractPathTracer):
                 if needs_diffraction_filter
                 else jnp.ones(sites.kind.shape[0], dtype=bool)
             )
+            if drop_all_diffraction:
+                valid = valid & (sites.kind != InteractionType.DIFFRACTION)
             if needs_mask_filter:
                 valid = valid & interaction_sites_mesh_mask(scene.mesh, sites)
 
-            graph = DiGraph.from_complete_graph(graph)
-            from_, to = graph.insert_from_and_to_nodes()
-            graph.filter_by_mask(np.asarray(valid), fast_mode=True)
-        else:
-            from_ = graph.num_nodes
-            to = from_ + 1
+            active_idx = jnp.asarray(np.flatnonzero(np.asarray(valid)), dtype=jnp.int32)
+            sites = InteractionSites(
+                kind=sites.kind[active_idx],
+                primitive=sites.primitive[active_idx],
+            )
 
+        graph = CompleteGraph(sites.kind.shape[0])
+        from_ = graph.num_nodes
+        to = from_ + 1
         return graph, from_, to, sites
+
+    def _build_candidate_graph(
+        self,
+        scene: "Scene",
+        allowed_interactions: "frozenset[InteractionType]",
+    ) -> tuple[CompleteGraph | DiGraph, int, int, InteractionSites]:
+        """Build the shared candidate graph for multi-order enumeration.
+
+        Returns:
+            A tuple ``(graph, from_node, to_node, interaction_sites)``.
+        """
+        return self._build_graph(scene, allowed_interactions)
 
     def _generate_path_candidates_for_one_order(
         self,
         scene: "Scene",
         order: int,
         allowed_interactions: "frozenset[InteractionType]",
+        *,
+        graph_data: tuple[CompleteGraph | DiGraph, int, int, InteractionSites]
+        | None = None,
     ) -> tuple[
         Int[Array, "num_candidates order"],
         Int[Array, "num_candidates order"],
     ]:
         from differt.em import InteractionType  # ruff: ignore[import-outside-top-level]
 
-        graph, from_, to, sites = self._build_graph(scene, allowed_interactions)
+        if order == 0:
+            return jnp.empty((1, 0), dtype=int), jnp.empty((1, 0), dtype=jnp.int32)
+
+        graph, from_, to, sites = (
+            self._build_graph(scene, allowed_interactions)
+            if graph_data is None
+            else graph_data
+        )
 
         site_candidates = jnp.asarray(
             graph.all_paths_array(
@@ -159,6 +185,7 @@ class ExhaustivePathTracer(AbstractPathTracer):
 
         if (
             self.max_diffractions is not None
+            and self.max_diffractions > 0
             and InteractionType.DIFFRACTION in allowed_interactions
         ):
             num_diffractions = jnp.sum(
