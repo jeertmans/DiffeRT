@@ -765,6 +765,19 @@ class TestHybridPathTracer:
         assert jnp.all(diff_count <= 1)
         assert jnp.any(diff_count == 1)
 
+        chunked = list(
+            tracer.generate_path_candidates_chunks_iter(
+                simple_street_canyon_scene,
+                order=2,
+                allowed_interactions=allowed,
+                chunk_size=16,
+            )
+        )
+        for _, chunk_itypes in chunked:
+            assert jnp.all(
+                (chunk_itypes == InteractionType.DIFFRACTION).sum(axis=-1) <= 1
+            )
+
 
 def test_image_method_parallel_mirrors() -> None:
     tx = jnp.array([0.0, 0.0, 1.0])
@@ -773,3 +786,11 @@ def test_image_method_parallel_mirrors() -> None:
     mn = jnp.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]])
     pts = image_method(tx, rx, mv, mn)
     assert jnp.all(jnp.isfinite(pts))
+
+
+def test_padded_chunks_zero_phantom_los(canyon_scene: Scene) -> None:
+    tracer = ExhaustivePathTracer(chunk_size=4)
+    traced_chunks = list(tracer.trace_paths(canyon_scene, order=0, pad_chunks=True))
+    total_valid = sum(int(chunk.mask.sum()) for chunk in traced_chunks)
+    unpadded = ExhaustivePathTracer().trace_paths(canyon_scene, order=0)
+    assert total_valid == int(unpadded.mask.sum())

@@ -1,5 +1,6 @@
 import abc
 from collections.abc import Iterator, Sequence
+from itertools import starmap
 from typing import TYPE_CHECKING, Any, overload
 
 import equinox as eqx
@@ -377,25 +378,54 @@ class AbstractPathTracer(AbstractPathSolver):
             :class:`~differt.geometry.SizedIterator`.
 
         Raises:
+            ValueError: If ``chunk_size`` is not strictly positive.
             NotImplementedError: If ``order`` is a sequence of orders and
                 ``chunk_size`` is not :data:`None`.
         """
-        if not isinstance(order, int) and chunk_size is not None:
+        effective_chunk_size = (
+            getattr(self, "chunk_size", None) if chunk_size is None else chunk_size
+        )
+        if effective_chunk_size is not None and effective_chunk_size <= 0:
+            msg = (
+                f"'chunk_size' must be a positive integer, got {effective_chunk_size}."
+            )
+            raise ValueError(msg)
+
+        if not isinstance(order, int) and effective_chunk_size is not None:
             msg = "Chunked generation ('chunk_size') is not supported when 'order' is a sequence of orders."  # TODO: implement me, this should be relatively easy to do
             raise NotImplementedError(msg)
 
-        if chunk_size is not None:
+        if effective_chunk_size is not None:
             chunks_iter = self.generate_path_candidates_chunks_iter(
                 scene,
                 order,
                 allowed_interactions,
-                chunk_size=chunk_size,
+                chunk_size=effective_chunk_size,
                 pad_chunks=pad_chunks,
             )
-            traced_chunks = (
-                self.trace_path_candidates(scene, cands, types, allowed_interactions)
-                for cands, types in chunks_iter
-            )
+
+            def _trace_chunk(
+                cands: Int[Array, "chunk_size order"],
+                types: Int[Array, "chunk_size order"],
+            ) -> TracedPaths:
+                traced = self.trace_path_candidates(
+                    scene, cands, types, allowed_interactions
+                )
+                if pad_chunks:
+                    if order == 0:
+                        valid_rows = jnp.arange(cands.shape[-2]) == 0
+                    else:
+                        valid_rows = jnp.any(cands >= 0, axis=-1)
+                    traced = eqx.tree_at(
+                        lambda p: p.mask,
+                        traced,
+                        traced.mask & valid_rows
+                        if traced.mask.dtype == jnp.bool_
+                        else traced.mask * valid_rows.astype(traced.mask.dtype),
+                    )
+                return traced
+
+            traced_chunks = starmap(_trace_chunk, chunks_iter)
             if hasattr(chunks_iter, "__len__"):
                 return SizedIterator(traced_chunks, size=chunks_iter.__len__)
             # Custom overrides of 'generate_path_candidates_chunks_iter' are
@@ -731,15 +761,21 @@ def _trace_path_candidates(
     is_transmission = active & (interaction_types_norm == InteractionType.TRANSMISSION)
 
     # 1 - Broadcast arrays
+    num_triangles = mesh.triangles.shape[0]
+    surface_candidates = jnp.where(
+        active & ~is_diffraction,
+        jnp.clip(safe_path_candidates, 0, max(num_triangles - 1, 0)),
+        0,
+    )
 
     if mesh.assume_quads:
         # [num_path_candidates 2*order]
-        quad_path_candidates = jnp.repeat(safe_path_candidates, 2, axis=-1)
+        quad_path_candidates = jnp.repeat(surface_candidates, 2, axis=-1)
         # Shift odd indices by 1
         quad_path_candidates = quad_path_candidates.at[..., 1::2].add(1)
         k = 2
     else:
-        quad_path_candidates = safe_path_candidates
+        quad_path_candidates = surface_candidates
         k = 1
 
     # [num_path_candidates k*order 3]
@@ -752,13 +788,22 @@ def _trace_path_candidates(
         num_path_candidates, k * order, 3, 3
     )  # reshape required if mesh is empty
 
-    if mesh.mask is not None:
-        # For a ray to be active, it must hit triangles that are not masked out (i.e, inactive).
-        # Placeholder interactions are excluded from this requirement.
+    effective_mask = mesh._effective_mask()  # ruff: ignore[private-member-access]
+    if effective_mask is not None:
+        # For a ray to be active, every active interaction must lie on an active
+        # triangle/quad (or active diffraction edge). Placeholder interactions
+        # are excluded from this requirement.
+        # [num_path_candidates order]
+        surface_active = jnp.take(effective_mask, surface_candidates, axis=0)
+        if use_fermat and num_triangles > 0:
+            diff_mask = mesh.diffraction_edges_mask.ravel()
+            safe_diff = jnp.where(is_diffraction, safe_path_candidates, 0)
+            diff_active = jnp.take(diff_mask, safe_diff, axis=0)
+            slot_active = jnp.where(is_diffraction, diff_active, surface_active)
+        else:
+            slot_active = surface_active
         # [num_path_candidates]
-        active_rays = (jnp.take(mesh.mask, safe_path_candidates, axis=0) | ~active).all(
-            axis=-1
-        )
+        active_rays = (slot_active | ~active).all(axis=-1)
     else:
         active_rays = None
 
@@ -771,7 +816,7 @@ def _trace_path_candidates(
     ]  # Only one vertex per triangle is needed
 
     # [num_path_candidates order 3]
-    mirror_normals = jnp.take(mesh.normals, safe_path_candidates, axis=0)
+    mirror_normals = jnp.take(mesh.normals, surface_candidates, axis=0)
 
     # 2 - Trace paths
 
@@ -995,8 +1040,6 @@ def _trace_path_candidates(
     if smoothing_factor is not None:
         # Exclude each segment's own endpoint bounce primitive(s) so smooth
         # sigmoid transitions at t=0 and t=1 never self-occlude valid bounces.
-        num_triangles = mesh.triangles.shape[0]
-        effective_mask = mesh._effective_mask()  # ruff: ignore[private-member-access]
         if order > 0 and num_triangles > 0 and num_path_candidates > 0:
             base_active = (
                 effective_mask
@@ -1008,11 +1051,6 @@ def _trace_path_candidates(
             )
             cand_idx = jnp.arange(num_path_candidates)[:, None]
             seg_idx = jnp.arange(order)[None, :]
-            surface_candidates = jnp.where(
-                active & ~is_diffraction,
-                jnp.clip(safe_path_candidates, 0, max(num_triangles - 1, 0)),
-                0,
-            )
             # Bounce j touches segment j (ending at bounce j) and segment j+1 (starting at bounce j).
             b_tri0 = jnp.where(
                 active,
@@ -1141,19 +1179,11 @@ def _trace_path_candidates(
         (tx_objects, path_candidates_for_objects, rx_objects), axis=-1
     )
 
-    # Build interaction_types for the output
-    if interaction_types is not None:
-        # Broadcast to match TX/RX dims
-        out_interaction_types = jnp.broadcast_to(
-            interaction_types,
-            (num_tx_vertices, num_rx_vertices, num_path_candidates, order),
-        )
-    else:
-        # Default: all specular reflections (value 0)
-        out_interaction_types = jnp.zeros(
-            (num_tx_vertices, num_rx_vertices, num_path_candidates, order),
-            dtype=jnp.int32,
-        )
+    # Preserve '-1' placeholder interaction types even when 'interaction_types' was None.
+    out_interaction_types = jnp.broadcast_to(
+        interaction_types_norm,
+        (num_tx_vertices, num_rx_vertices, num_path_candidates, order),
+    )
 
     return TracedPaths(
         vertices,
