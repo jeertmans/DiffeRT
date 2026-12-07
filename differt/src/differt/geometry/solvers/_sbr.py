@@ -60,15 +60,28 @@ class SBRPathLauncher(AbstractPathLauncher):
         tx_vertices = scene.transmitters.reshape(-1, 3)
         rx_vertices = scene.receivers.reshape(-1, 3)
         num_tx_vertices = tx_vertices.shape[0]
-        triangle_vertices = scene.mesh.triangle_vertices
+        mesh = scene.mesh
+        effective_mask = mesh._effective_mask()  # ruff: ignore[private-member-access]
+        if effective_mask is not None:
+            mesh_verts = mesh.triangle_vertices.reshape(-1, 3)
+            active_vertices = jnp.concatenate(
+                (
+                    jnp.repeat(effective_mask, 3, axis=0),
+                    jnp.ones((rx_vertices.shape[0],), dtype=bool),
+                ),
+                axis=0,
+            )
+        else:
+            mesh_verts = mesh.vertices
+            active_vertices = None
 
-        world_vertices = jnp.concatenate(
-            (triangle_vertices.reshape(-1, 3), rx_vertices), axis=0
-        )
+        world_vertices = jnp.concatenate((mesh_verts, rx_vertices), axis=0)
 
-        frustums = jax.vmap(viewing_frustum, in_axes=(0, None))(
-            tx_vertices, world_vertices
-        )
+        frustums = jax.vmap(
+            lambda tx: viewing_frustum(
+                tx, world_vertices, active_vertices=active_vertices
+            )
+        )(tx_vertices)
 
         ray_origins = jnp.broadcast_to(
             tx_vertices[:, None, :], (num_tx_vertices, self.num_rays, 3)
@@ -305,12 +318,26 @@ class SBRPathTracer(HybridPathTracer):
         rx_vertices = scene.receivers.reshape(-1, 3)
         num_tx_vertices = tx_vertices.shape[0]
 
-        world_vertices = jnp.concatenate(
-            (mesh.triangle_vertices.reshape(-1, 3), rx_vertices), axis=0
-        )
-        frustums = jax.vmap(viewing_frustum, in_axes=(0, None))(
-            tx_vertices, world_vertices
-        )
+        effective_mask = mesh._effective_mask()  # ruff: ignore[private-member-access]
+        if effective_mask is not None:
+            mesh_verts = mesh.triangle_vertices.reshape(-1, 3)
+            active_vertices = jnp.concatenate(
+                (
+                    jnp.repeat(effective_mask, 3, axis=0),
+                    jnp.ones((rx_vertices.shape[0],), dtype=bool),
+                ),
+                axis=0,
+            )
+        else:
+            mesh_verts = mesh.vertices
+            active_vertices = None
+
+        world_vertices = jnp.concatenate((mesh_verts, rx_vertices), axis=0)
+        frustums = jax.vmap(
+            lambda tx: viewing_frustum(
+                tx, world_vertices, active_vertices=active_vertices
+            )
+        )(tx_vertices)
 
         ray_origins = jnp.broadcast_to(
             tx_vertices[:, None, :], (num_tx_vertices, self.num_rays, 3)
@@ -328,6 +355,29 @@ class SBRPathTracer(HybridPathTracer):
             max_order,
         )
 
+    def _truncate_candidates(
+        self,
+        path_candidates: Int[Array, "num_candidates order"],
+        path_interaction_types: Int[Array, "num_candidates order"],
+        counts: Int[Array, " num_candidates"] | None = None,
+    ) -> tuple[
+        Int[Array, "kept_candidates order"],
+        Int[Array, "kept_candidates order"],
+    ]:
+        """Rank and truncate candidates by ``(num_active_bounces, -counts)``.
+
+        Returns:
+            A tuple ``(kept_candidates, kept_interaction_types)``.
+        """
+        if path_candidates.shape[0] <= self.max_num_candidates:
+            return path_candidates, path_interaction_types
+
+        num_active = jnp.sum(path_candidates >= 0, axis=-1)
+        if counts is None:
+            counts = jnp.ones((path_candidates.shape[0],), dtype=jnp.int32)
+        order_idx = jnp.lexsort((-counts, num_active))[: self.max_num_candidates]
+        return path_candidates[order_idx], path_interaction_types[order_idx]
+
     def _deduplicate_candidates(
         self,
         candidates: Int[Array, "num_rays_total order"],
@@ -340,6 +390,8 @@ class SBRPathTracer(HybridPathTracer):
 
         The output size is bounded by :attr:`max_num_candidates`, regardless
         of the order or the number of rays that discovered each sequence.
+        When truncation is required, lower-order paths and paths hit by more
+        rays are preserved first.
 
         Args:
             candidates: The (possibly duplicated, unbounded) discovered
@@ -351,22 +403,26 @@ class SBRPathTracer(HybridPathTracer):
         Returns:
             The deduplicated, bounded path candidates and interaction types.
         """
-        if interaction_types is None:
-            interaction_types = jnp.where(candidates >= 0, 0, -1).astype(jnp.int32)
-
         if candidates.shape[-1] == 0:
             return jnp.zeros((1, 0), dtype=int), jnp.zeros((1, 0), dtype=jnp.int32)
 
+        if interaction_types is None:
+            unique_cands, counts = jnp.unique(candidates, axis=0, return_counts=True)
+            path_candidates = unique_cands.astype(int)
+            path_interaction_types = jnp.where(path_candidates >= 0, 0, -1).astype(
+                jnp.int32
+            )
+            return self._truncate_candidates(
+                path_candidates, path_interaction_types, counts
+            )
+
         pairs = jnp.stack((candidates, interaction_types), axis=-1)
-        unique_pairs = jnp.unique(pairs, axis=0)
+        unique_pairs, counts = jnp.unique(pairs, axis=0, return_counts=True)
         path_candidates = unique_pairs[..., 0].astype(int)
         path_interaction_types = unique_pairs[..., 1].astype(jnp.int32)
-
-        if path_candidates.shape[0] > self.max_num_candidates:
-            path_candidates = path_candidates[: self.max_num_candidates]
-            path_interaction_types = path_interaction_types[: self.max_num_candidates]
-
-        return path_candidates, path_interaction_types
+        return self._truncate_candidates(
+            path_candidates, path_interaction_types, counts
+        )
 
     def _generate_reflection_candidates(
         self,
@@ -419,27 +475,38 @@ class SBRPathTracer(HybridPathTracer):
             return self._generate_reflection_candidates(scene, 0)
 
         # A single ray population is shared across all requested orders,
-        # launched once, up to 'max_order' bounces. For each requested order,
-        # the prefix of each ray trajectory up to that depth (for rays that
-        # completed at least that many bounces) is collected, padded with
-        # placeholders up to 'max_order', and combined into a single array
-        # bounded by 'max_num_candidates'.
+        # launched once, up to 'max_order' bounces. Since distinct orders
+        # have distinct trailing '-1' counts, their per-order unique rows
+        # are already pairwise disjoint and need no second global jnp.unique.
         raw = self._launch_and_record(scene, max_order)
         all_candidates: list[Int[Array, "... max_order"]] = []
+        all_types: list[Int[Array, "... max_order"]] = []
+        all_counts: list[Int[Array, ...]] = []
         for o in order_list:
             if o == 0:
                 all_candidates.append(jnp.full((1, max_order), -1, dtype=int))
+                all_types.append(jnp.full((1, max_order), -1, dtype=jnp.int32))
+                all_counts.append(jnp.array([raw.shape[0]], dtype=jnp.int32))
             else:
                 hits = raw[:, :o]
                 hits = hits[hits[:, o - 1] >= 0]
-                hits = jnp.unique(hits, axis=0).astype(int)
-                cands_o, _ = _pad_path_candidates(
-                    hits, jnp.zeros_like(hits, dtype=jnp.int32), max_order
+                unique_hits, counts_o = jnp.unique(hits, axis=0, return_counts=True)
+                unique_hits = unique_hits.astype(int)
+                cands_o, types_o = _pad_path_candidates(
+                    unique_hits,
+                    jnp.zeros_like(unique_hits, dtype=jnp.int32),
+                    max_order,
                 )
                 all_candidates.append(cands_o)
+                all_types.append(types_o)
+                all_counts.append(counts_o.astype(jnp.int32))
 
-        combined = jnp.concatenate(all_candidates, axis=0)
-        return self._deduplicate_candidates(combined)
+        combined_cands = jnp.concatenate(all_candidates, axis=0)
+        combined_types = jnp.concatenate(all_types, axis=0)
+        combined_counts = jnp.concatenate(all_counts, axis=0)
+        return self._truncate_candidates(
+            combined_cands, combined_types, combined_counts
+        )
 
     def generate_path_candidates(
         self,
@@ -519,8 +586,16 @@ class SBRPathTracer(HybridPathTracer):
 
         Returns:
             An iterator over path candidates chunks.
+
+        Raises:
+            ValueError: If ``chunk_size`` is not strictly positive.
         """
-        effective_chunk_size = chunk_size or self.chunk_size
+        effective_chunk_size = self.chunk_size if chunk_size is None else chunk_size
+        if effective_chunk_size is not None and effective_chunk_size <= 0:
+            msg = (
+                f"'chunk_size' must be a positive integer, got {effective_chunk_size}."
+            )
+            raise ValueError(msg)
         fallback = self._single_chunk_fallback(
             scene, order, *args, chunk_size=effective_chunk_size, **kwargs
         )
