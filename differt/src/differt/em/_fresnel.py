@@ -6,6 +6,21 @@ from jaxtyping import Array, ArrayLike, Complex, Float, Inexact
 from differt.utils import safe_divide
 
 
+def _causal_sqrt(z: Complex[Array, " *batch"]) -> Complex[Array, " *batch"]:
+    """Compute the causal complex square root with Im(w) <= 0 and finite grad at 0.
+
+    Returns:
+        The causal square root of ``z``.
+    """
+    is_zero = z == 0.0
+    z_safe = jnp.where(is_zero, jnp.ones_like(z), z)
+    w = jnp.where(is_zero, jnp.zeros_like(z), jnp.sqrt(z_safe))
+    # For e^{+jwt} time convention, evanescent waves (Re(z) < 0, Im(z) == 0)
+    # must select the negative-imaginary branch so exp(-j*k*z) decays.
+    flip = (jnp.real(z) < 0.0) & (jnp.imag(z) == 0.0)
+    return jnp.where(flip, -w, w)
+
+
 @eqx.filter_jit
 def refractive_index(
     epsilon_r: Inexact[ArrayLike, " *#batch"],
@@ -189,7 +204,9 @@ def fresnel_coefficients(
     c_dtype = (
         jnp.complex128 if dtype in {jnp.float64, jnp.complex128} else jnp.complex64
     )
-    n_r_cos_theta_t = jnp.sqrt((n_r_squared + cos_theta_i_squared - 1).astype(c_dtype))
+    n_r_cos_theta_t = _causal_sqrt(
+        (n_r_squared + cos_theta_i_squared - 1).astype(c_dtype)
+    )
     two_cos_theta_i = 2 * cos_theta_i
 
     r_s = safe_divide(
@@ -538,7 +555,11 @@ def slab_coefficients(
 
     eta = jax.lax.integer_pow(jnp.asarray(n_r), 2)
     sin_theta_i_sqr = 1.0 - jax.lax.integer_pow(jnp.asarray(cos_theta_i), 2)
-    a = jnp.sqrt(eta - sin_theta_i_sqr)
+    dtype = jnp.result_type(eta, sin_theta_i_sqr)
+    c_dtype = (
+        jnp.complex128 if dtype in {jnp.float64, jnp.complex128} else jnp.complex64
+    )
+    a = _causal_sqrt((eta - sin_theta_i_sqr).astype(c_dtype))
 
     q = (2.0 * jnp.pi * thickness / wavelength) * a
     exp_j_q = jnp.exp(-1j * q)

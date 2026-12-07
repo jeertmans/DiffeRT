@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-fixed)=
+### Fixed
+
+- Fixed {func}`fresnel_coefficients<differt.em.fresnel_coefficients>` and {func}`slab_coefficients<differt.em.slab_coefficients>` to use the causal evanescent branch cut, prevent thick-slab overflow, and avoid critical-angle `NaN` gradients (by <gh-user:jeertmans>, in <gh-pr:579>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 
