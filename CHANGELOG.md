@@ -37,6 +37,7 @@ with one *slight* but **important** difference:
 - Replaced trigonometric spherical basis computation with a pole-safe algebraic formulation, improved near-normal fallback in {func}`sp_directions<differt.em.sp_directions>`, and added double-where gradient guards across scattering lobes and diffraction edges (by <gh-user:jeertmans>, in <gh-pr:613>).
 - Fixed negative converging curvature handling in {meth}`WavefrontState.diffract<differt.em.WavefrontState.diffract>`, section-based cylindrical/scattering spreading in {func}`propagate_wavefront<differt.em.propagate_wavefront>`, and multi-bounce UTD distance parameter `L` (by <gh-user:jeertmans>, in <gh-pr:614>).
 - Fixed independent incident/scattered polarization bases, illuminated `cos(theta_i)` foreshortening, gradient-safe XPD rotation, and reciprocal spreading in {meth}`GeometricFieldSolver.scattering_matrix<differt.em.GeometricFieldSolver.scattering_matrix>` (by <gh-user:jeertmans>, in <gh-pr:615>).
+- Conjugated `B` in {func}`poynting_vector<differt.em.poynting_vector>`, added solid-angle weighting to {meth}`AbstractAntenna.directivity<differt.em.AbstractAntenna.directivity>`, fixed {class}`Dipole<differt.em.Dipole>` `look_at` rotation and center offsets, and added 2D Jones vector and conjugate RX projection support in {meth}`GeometricFieldSolver.compute_fields<differt.em.GeometricFieldSolver.compute_fields>` (by <gh-user:jeertmans>, in <gh-pr:616>).
 
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)

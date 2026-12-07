@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import pytest
 from jaxtyping import Array, ArrayLike, Float, Inexact, PRNGKeyArray
 
-from differt.em import c
+from differt.em import c, compute_received_fields, poynting_vector
 from differt.em._antenna import (
     AbstractAntenna,
     AbstractFarFieldAntenna,
@@ -17,7 +17,7 @@ from differt.em._antenna import (
     HWDipolePattern,
     ShortDipole,
 )
-from differt.geometry import normalize, spherical_to_cartesian
+from differt.geometry import Mesh, TracedPaths, normalize, spherical_to_cartesian
 
 from ..plotting.params import (
     skip_if_matplotlib_not_installed,
@@ -220,12 +220,12 @@ class TestDipole:
 
         dipole = Dipole(1e9, look_at=jnp.array([1.0, 1.0, 0.0]))
         got = normalize(dipole.moment)[0]
-        expected = jnp.array([0.0, 0.0, -1.0])
+        expected = jnp.array([0.0, 0.0, +1.0])
         chex.assert_trees_all_close(got, expected, atol=1e-6)
 
         dipole = Dipole(1e9, look_at=jnp.array([1.0, 0.0, -1.0]))
         got = normalize(dipole.moment)[0]
-        expected = jnp.array([-1.0, 0.0, -1.0]) / jnp.sqrt(2.0)
+        expected = jnp.array([+1.0, 0.0, +1.0]) / jnp.sqrt(2.0)
         chex.assert_trees_all_close(got, expected, atol=1e-6)
 
     @pytest.mark.parametrize("frequency", [0.1e9, 1e9, 10e9])
@@ -431,3 +431,32 @@ class TestHWDipolePattern:
         )
         with pytest.raises(NotImplementedError):
             pattern.polarization_vectors(jnp.array([1.0, 0.0, 0.0]))
+
+
+def test_complex_poynting_directivity_and_translated_dipole_center() -> None:
+    # Complex Poynting vector must conjugate B so Re(E x B*) is non-zero
+    e = jnp.array([1.0 + 1j, 0.0, 0.0])
+    b = jnp.array([0.0, 1.0 + 1j, 0.0])
+    s = poynting_vector(e, b)
+    assert float(jnp.real(s[2])) > 0.0
+    chex.assert_trees_all_close(jnp.imag(s[2]), 0.0, atol=1e-6)
+
+    # Numeric AbstractAntenna.directivity on Dipole peaks near 1.5
+    dipole = Dipole(frequency=1e9)
+    _, _, d = AbstractAntenna.directivity(dipole, num_points=60)
+    chex.assert_trees_all_close(d.max(), 1.5, rtol=0.05)
+
+    # Translated Dipole.center must yield identical field to origin-centered Dipole
+    offset = jnp.array([5.0, -3.0, 2.0])
+    d_origin = Dipole(frequency=1e9)
+    d_shifted = Dipole(frequency=1e9, center=offset)
+    tx, rx = jnp.array([0.0, 0.0, 0.0]), jnp.array([10.0, 0.0, 0.0])
+    paths = TracedPaths(
+        vertices=jnp.array([[tx, rx]]),
+        objects=jnp.array([[-1, -1]]),
+        mask=jnp.array([True]),
+        interaction_types=jnp.empty((1, 0), dtype=int),
+    )
+    f_origin = compute_received_fields(paths, Mesh.empty(), tx_polarization=d_origin)
+    f_shifted = compute_received_fields(paths, Mesh.empty(), tx_polarization=d_shifted)
+    chex.assert_trees_all_close(f_shifted, f_origin, rtol=1e-5)

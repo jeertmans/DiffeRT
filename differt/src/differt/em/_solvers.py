@@ -22,6 +22,7 @@ from ._utils import _spherical_basis, sp_directions, sp_rotation_matrix
 from ._wavefront import _ASTIGMATIC_TUPLE_LEN, WavefrontState, propagate_wavefront
 
 _SIN_BETA_ZERO_TOL = 1e-24
+_JONES_VECTOR_DIM = 2
 
 
 def _angle_on_0_2pi(
@@ -1291,40 +1292,47 @@ class GeometricFieldSolver(AbstractFieldSolver):
         theta_hat_0 = theta_hat_arr[..., 0, :]
         phi_hat_0 = phi_hat_arr[..., 0, :]
 
+        dtype = jnp.result_type(paths.vertices, jnp.float32)
+        cdtype = jnp.complex128 if dtype == jnp.float64 else jnp.complex64
+
         if hasattr(tx_polarization, "fields"):
-            T = paths.vertices[..., 0, :]
             r_hat = k[..., 0, :]
-            e_init, _ = tx_polarization.fields(T + r_hat)
-            e_dir = e_init * jnp.exp(1j * tx_polarization.wavenumber)
+            e_init, _ = tx_polarization.fields(tx_polarization.center + r_hat)
+            # Strip the unit-sphere propagation phase exp(+j*k*1) from Dipole.fields.
+            e_dir = e_init * jnp.exp(-1j * tx_polarization.wavenumber)
             e_theta = jnp.sum(e_dir * theta_hat_0, axis=-1)
             e_phi = jnp.sum(e_dir * phi_hat_0, axis=-1)
             e_field = jnp.stack([e_theta, e_phi], axis=-1)
         elif hasattr(tx_polarization, "polarization_vectors"):
-            T = paths.vertices[..., 0, :]
             r_hat = k[..., 0, :]
-            s_vec, p_vec = tx_polarization.polarization_vectors(T + r_hat)
+            s_vec, p_vec = tx_polarization.polarization_vectors(
+                tx_polarization.center + r_hat
+            )
             e_theta = jnp.sum(s_vec * theta_hat_0, axis=-1) + jnp.sum(
                 p_vec * theta_hat_0, axis=-1
             )
             e_phi = jnp.sum(s_vec * phi_hat_0, axis=-1) + jnp.sum(
                 p_vec * phi_hat_0, axis=-1
             )
-            e_field = jnp.stack([e_theta, e_phi], axis=-1).astype(complex)
+            e_field = jnp.stack([e_theta, e_phi], axis=-1).astype(cdtype)
         elif tx_polarization == "V":
             e_field = jnp.stack(
                 [jnp.ones(theta_hat_0.shape[:-1]), jnp.zeros(theta_hat_0.shape[:-1])],
                 axis=-1,
-            ).astype(complex)
+            ).astype(cdtype)
         elif tx_polarization == "H":
             e_field = jnp.stack(
                 [jnp.zeros(theta_hat_0.shape[:-1]), jnp.ones(theta_hat_0.shape[:-1])],
                 axis=-1,
-            ).astype(complex)
+            ).astype(cdtype)
         else:
-            p = jnp.asarray(tx_polarization, dtype=complex)
-            p_dot_theta = jnp.sum(p * theta_hat_0, axis=-1)
-            p_dot_phi = jnp.sum(p * phi_hat_0, axis=-1)
-            e_field = jnp.stack([p_dot_theta, p_dot_phi], axis=-1)
+            p = jnp.asarray(tx_polarization, dtype=cdtype)
+            if p.shape[-1] == _JONES_VECTOR_DIM:
+                e_field = jnp.broadcast_to(p, (*theta_hat_0.shape[:-1], 2))
+            else:
+                p_dot_theta = jnp.sum(p * theta_hat_0, axis=-1)
+                p_dot_phi = jnp.sum(p * phi_hat_0, axis=-1)
+                e_field = jnp.stack([p_dot_theta, p_dot_phi], axis=-1)
 
         e_field_vec = e_field[..., None]
 
@@ -1346,39 +1354,50 @@ class GeometricFieldSolver(AbstractFieldSolver):
         phi_hat_last = phi_hat_arr[..., -1, :]
 
         if hasattr(rx_polarization, "fields"):
-            r = paths.vertices[..., -1, :]
             k_last = k[..., -1, :]
-            e_rx, _ = rx_polarization.fields(r - k_last)
-            e_rx_dir = e_rx * jnp.exp(1j * rx_polarization.wavenumber)
+            e_rx, _ = rx_polarization.fields(rx_polarization.center - k_last)
+            e_rx_dir = e_rx * jnp.exp(-1j * rx_polarization.wavenumber)
             u_theta = jnp.sum(e_rx_dir * theta_hat_last, axis=-1)
             u_phi = jnp.sum(e_rx_dir * phi_hat_last, axis=-1)
             u = jnp.stack([u_theta, u_phi], axis=-1)
         elif hasattr(rx_polarization, "polarization_vectors"):
-            r = paths.vertices[..., -1, :]
             k_last = k[..., -1, :]
-            s_vec, p_vec = rx_polarization.polarization_vectors(r - k_last)
+            s_vec, p_vec = rx_polarization.polarization_vectors(
+                rx_polarization.center - k_last
+            )
             u_theta = jnp.sum(s_vec * theta_hat_last, axis=-1) + jnp.sum(
                 p_vec * theta_hat_last, axis=-1
             )
             u_phi = jnp.sum(s_vec * phi_hat_last, axis=-1) + jnp.sum(
                 p_vec * phi_hat_last, axis=-1
             )
-            u = jnp.stack([u_theta, u_phi], axis=-1).astype(complex)
+            u = jnp.stack([u_theta, u_phi], axis=-1).astype(cdtype)
         elif rx_polarization == "V":
-            theta_hat_neg_k_last = _spherical_basis(-k[..., -1, :])[0]
-            a_coeff = jnp.sum(theta_hat_last * theta_hat_neg_k_last, axis=-1)
-            u = jnp.stack([a_coeff, jnp.zeros_like(a_coeff)], axis=-1)
+            u = jnp.stack(
+                [
+                    jnp.ones(theta_hat_last.shape[:-1], dtype=dtype),
+                    jnp.zeros(theta_hat_last.shape[:-1], dtype=dtype),
+                ],
+                axis=-1,
+            )
         elif rx_polarization == "H":
-            theta_hat_neg_k_last = _spherical_basis(-k[..., -1, :])[0]
-            a_coeff = jnp.sum(theta_hat_last * theta_hat_neg_k_last, axis=-1)
-            u = jnp.stack([jnp.zeros_like(a_coeff), -a_coeff], axis=-1)
+            u = jnp.stack(
+                [
+                    jnp.zeros(theta_hat_last.shape[:-1], dtype=dtype),
+                    -jnp.ones(theta_hat_last.shape[:-1], dtype=dtype),
+                ],
+                axis=-1,
+            )
         else:
             p = jnp.asarray(rx_polarization)
-            p_dot_theta = jnp.sum(p * theta_hat_last, axis=-1)
-            p_dot_phi = jnp.sum(p * phi_hat_last, axis=-1)
-            u = jnp.stack([p_dot_theta, p_dot_phi], axis=-1)
+            if p.shape[-1] == _JONES_VECTOR_DIM:
+                u = jnp.broadcast_to(p, (*theta_hat_last.shape[:-1], 2))
+            else:
+                p_dot_theta = jnp.sum(p * theta_hat_last, axis=-1)
+                p_dot_phi = jnp.sum(p * phi_hat_last, axis=-1)
+                u = jnp.stack([p_dot_theta, p_dot_phi], axis=-1)
 
-        a_r = jnp.sum(u * e_field, axis=-1)
+        a_r = jnp.sum(jnp.conj(u) * e_field, axis=-1)
 
         s_tot = s.sum(axis=-2)[..., 0]
         effective_wf = (

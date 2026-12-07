@@ -7,11 +7,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, ArrayLike, Float, Inexact
 
-from differt.geometry._utils import (
-    cartesian_to_spherical,
-    normalize,
-    spherical_to_cartesian,
-)
+from differt.geometry._utils import normalize
 from differt.plotting import PlotOutput, draw_surface
 
 from ._constants import c, epsilon_0, mu_0
@@ -34,7 +30,7 @@ def poynting_vector(
 
         It can be either real or complex-valued.
     """
-    return jnp.cross(jnp.asarray(e), jnp.asarray(b)) / mu_0
+    return jnp.cross(jnp.asarray(e), jnp.conj(jnp.asarray(b))) / mu_0
 
 
 class BaseAntenna(eqx.Module):
@@ -232,8 +228,8 @@ class AbstractAntenna(BaseAntenna):
 
             :meth:`directive_gain`
         """
-        u, du = jnp.linspace(0, 2 * jnp.pi, num_points * 2, retstep=True)
-        v, dv = jnp.linspace(0, jnp.pi, num_points, retstep=True)
+        u = jnp.linspace(0, 2 * jnp.pi, num_points * 2, endpoint=False)
+        v = jnp.linspace(0, jnp.pi, num_points)
         x = jnp.outer(jnp.cos(u), jnp.sin(v))
         y = jnp.outer(jnp.sin(u), jnp.sin(v))
         z = jnp.outer(jnp.ones_like(u), jnp.cos(v))
@@ -242,15 +238,12 @@ class AbstractAntenna(BaseAntenna):
 
         s = self.poynting_vector(r)
 
-        p = jnp.linalg.norm(s, axis=-1)
+        p = jnp.linalg.norm(jnp.real(s), axis=-1)
 
-        ds = du * dv
+        sin_v = jnp.sin(v)
+        p_avg = jnp.sum(p * sin_v) / (jnp.sum(sin_v) * u.shape[0])
 
-        # Power per unit solid angle
-        U = p / ds  # ruff: ignore[non-lowercase-variable-in-function]
-        p_tot = jnp.sum(p * jnp.sin(v)) / (4 * jnp.pi)
-
-        return u, v, U / p_tot
+        return u, v, p / p_avg
 
     def directive_gain(
         self,
@@ -422,42 +415,65 @@ class Dipole(AbstractAntenna):
         num_wavelengths: Float[ArrayLike, ""] = 0.5,
         *,
         length: Float[ArrayLike, ""] | None = None,
-        moment: Float[ArrayLike, "3"] | None = jnp.array([0.0, 0.0, 1.0]),
+        moment: Float[ArrayLike, "3"] | None = None,
         current: Float[ArrayLike, ""] | None = 1.0,
         charge: Float[ArrayLike, ""] | None = None,
-        center: Float[ArrayLike, "3"] = jnp.array([0.0, 0.0, 0.0]),
+        center: Float[ArrayLike, "3"] | None = None,
         look_at: Float[ArrayLike, "3"] | None = None,
     ) -> None:
-        super().__init__(jnp.asarray(frequency), center=jnp.asarray(center))
+        center_arr = (
+            jnp.array([0.0, 0.0, 0.0]) if center is None else jnp.asarray(center)
+        )
+        super().__init__(jnp.asarray(frequency), center=center_arr)
 
         if length is not None:
             self.length = jnp.asarray(length)
         else:
             self.length = jnp.asarray(num_wavelengths) * self.wavelength
 
-        moment = jnp.array(moment)
+        moment_arr = jnp.array([0.0, 0.0, 1.0]) if moment is None else jnp.array(moment)
 
         if charge is not None:
-            moment *= jnp.asarray(charge) * self.length / jnp.linalg.norm(moment)
-        elif current is not None:
-            moment *= (
-                jnp.asarray(current)
+            moment_arr = (
+                moment_arr
+                * jnp.asarray(charge)
                 * self.length
-                / (jnp.linalg.norm(moment) * self.angular_frequency)
+                / jnp.linalg.norm(moment_arr)
+            )
+        elif current is not None:
+            moment_arr = (
+                moment_arr
+                * jnp.asarray(current)
+                * self.length
+                / (jnp.linalg.norm(moment_arr) * self.angular_frequency)
             )
 
         if look_at is not None:
-            moment = spherical_to_cartesian(
-                cartesian_to_spherical(moment)
-                + (
-                    cartesian_to_spherical(
-                        normalize(jnp.asarray(look_at) - self.center)[0]
-                    )
-                    - cartesian_to_spherical(jnp.array([1.0, 0.0, 0.0]))
-                )
+            # Rotate the reference boresight +x onto d = normalize(look_at - center)
+            # using Rodrigues' rotation formula (with antiparallel fallback around +z).
+            d, _ = normalize(jnp.asarray(look_at) - self.center)
+            dx, dy, dz = d[0], d[1], d[2]
+            anti_tol = 1e-7
+            is_anti = (1.0 + dx) < anti_tol
+            inv = jnp.where(
+                is_anti,
+                jnp.zeros_like(dx),
+                1.0 / jnp.where(is_anti, jnp.ones_like(dx), 1.0 + dx),
             )
+            r_rodrigues = jnp.array([
+                [dx, -dy, -dz],
+                [dy, 1.0 - dy * dy * inv, -dy * dz * inv],
+                [dz, -dy * dz * inv, 1.0 - dz * dz * inv],
+            ])
+            r_anti = jnp.array([
+                [-1.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ])
+            rot = jnp.where(is_anti, r_anti, r_rodrigues)
+            moment_arr = rot @ moment_arr
 
-        self.moment = moment
+        self.moment = moment_arr
 
     @property
     def reference_power(self) -> Float[Array, ""]:
@@ -687,8 +703,7 @@ class AbstractRadiationPattern(BaseAntenna):
 
         g = jnp.sum(s * s, axis=-1) + jnp.sum(p * p, axis=-1)
 
-        # TODO: check if this is correct
-
+        # Unnormalized radiation intensity |s|^2 + |p|^2 returned directly.
         return u, v, g
 
     def directive_gain(
@@ -762,7 +777,7 @@ class AbstractRadiationPattern(BaseAntenna):
 
         gain = power / power.max()
 
-        r *= gain
+        r = self.center + (r - self.center) * gain
         gain = jnp.squeeze(gain, axis=-1)
 
         return draw_surface(
@@ -788,7 +803,17 @@ class HWDipolePattern(AbstractRadiationPattern):
 
 
 class ShortDipolePattern(AbstractRadiationPattern):
-    """A short dipole radiation pattern."""
+    """A short dipole radiation pattern.
+
+    Warning:
+        Not implemented yet.
+    """
 
     direction: Float[Array, "3"]
     """The dipole direction."""
+
+    def polarization_vectors(
+        self,
+        r: Float[ArrayLike, "*#batch 3"],
+    ) -> tuple[Float[Array, "*batch 3"], Float[Array, "*batch 3"]]:
+        raise NotImplementedError
