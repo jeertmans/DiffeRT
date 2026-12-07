@@ -1348,15 +1348,19 @@ def ray_intersect_triangle(
     h = jnp.cross(ray_directions, edge_2)
 
     # [*batch]
-    a = jnp.sum(h * edge_1, axis=-1)
-    a: Array = jnp.where(a == 0.0, jnp.inf, a)  # Avoid division by zero
+    a_raw = jnp.sum(h * edge_1, axis=-1)
+    abs_eps = jnp.abs(epsilon)
 
     if smoothing_factor is not None:
-        hit = smoothing_function(jnp.abs(a) - epsilon, smoothing_factor)
+        hit = smoothing_function(jnp.abs(a_raw) - abs_eps, smoothing_factor)
     else:
-        hit = jnp.abs(a) > epsilon
+        hit = jnp.abs(a_raw) > abs_eps
 
-    f = 1.0 / a
+    # Replace zero determinant with 1.0 (not inf) *after* testing |a_raw| > |eps|
+    # so parallel rays never bypass the check and gradients stay finite.
+    a: Array = jnp.where(a_raw == 0.0, jnp.ones_like(a_raw), a_raw)
+
+    f = jnp.where(a_raw == 0.0, jnp.zeros_like(a_raw), 1.0 / a)
     s = ray_origins - vertex_0
     u = f * jnp.sum(s * h, axis=-1)
 
@@ -1773,7 +1777,7 @@ def triangles_visible_from_vertex(
 
     # Combine the batch dimensions
     batch = jnp.broadcast_shapes(
-        ray_origins.shape[:-2],
+        ray_origins.shape[:-1],
         ray_directions.shape[:-2],
         triangle_vertices.shape[:-3],
         active_triangles.shape[:-1] if active_triangles is not None else (),
@@ -1861,7 +1865,7 @@ def first_triangle_hit_by_ray(
     ``*batch num_triangles 3`` (or bigger) is not possible, and you are only interested in
     getting the first triangle hit by the ray.
 
-    If two or more triangles are hit at the same distance, the one with the closest center to the ray origin is selected. Two triangles are considered to be hit at the same distance if their distances differ by less than ``100 * eps``, or ten times the ``epsilon`` keyword argument passed to :func:`ray_intersect_triangle`.
+    If two or more triangles are hit at the same distance, the one with the closest center to the ray origin is selected (breaking remaining ties by lowest triangle index). Two triangles are considered to be hit at the same distance if their distances differ by at most ``100 * eps``, where ``eps`` is the machine epsilon of the floating point dtype.
 
     .. note::
 
@@ -1895,11 +1899,8 @@ def first_triangle_hit_by_ray(
     ray_directions = jnp.asarray(ray_directions)
     triangle_vertices = jnp.asarray(triangle_vertices)
 
-    if epsilon := kwargs.get("epsilon"):
-        epsilon = 10.0 * jnp.asarray(epsilon)
-    else:
-        dtype = jnp.result_type(ray_origins, ray_directions, triangle_vertices)
-        epsilon = jnp.asarray(100.0 * jnp.finfo(dtype).eps)
+    dtype = jnp.result_type(ray_origins, ray_directions, triangle_vertices)
+    tol = jnp.asarray(100.0 * jnp.finfo(dtype).eps, dtype=dtype)
 
     num_triangles = triangle_vertices.shape[-3]
     if batch_size is None:
@@ -1922,30 +1923,36 @@ def first_triangle_hit_by_ray(
         # If there are no triangles, there are no hits
         return (
             jnp.full(batch, -1, dtype=jnp.int32),
-            jnp.full(
-                batch,
-                jnp.inf,
-                dtype=jnp.result_type(ray_origins, ray_directions, triangle_vertices),
-            ),
+            jnp.full(batch, jnp.inf, dtype=dtype),
         )
 
     def reduce_fn(
-        left: tuple[Int[Array, " *batch"], Float[Array, " *batch"]],
-        right: tuple[Int[Array, " *batch"], Float[Array, " *batch"]],
-    ) -> tuple[Int[Array, " *batch"], Float[Array, " *batch"]]:
-        left_indices, left_t = left
-        right_indices, right_t = right
-        cond = left_t < right_t
+        left: tuple[
+            Int[Array, " *batch"], Float[Array, " *batch"], Float[Array, " *batch"]
+        ],
+        right: tuple[
+            Int[Array, " *batch"], Float[Array, " *batch"], Float[Array, " *batch"]
+        ],
+    ) -> tuple[Int[Array, " *batch"], Float[Array, " *batch"], Float[Array, " *batch"]]:
+        left_indices, left_t, left_d = left
+        right_indices, right_t, right_d = right
+        left_strictly_closer = left_t + tol < right_t
+        right_strictly_closer = right_t + tol < left_t
+        tied_pick_left = (left_d < right_d) | (
+            (left_d == right_d) & (left_indices >= 0)
+        )
+        cond = left_strictly_closer | (~right_strictly_closer & tied_pick_left)
         t = jnp.where(cond, left_t, right_t)
         indices = jnp.where(cond, left_indices, right_indices)
-        return indices, t
+        dist_sq = jnp.where(cond, left_d, right_d)
+        return indices, t, dist_sq
 
     def map_fn(
         ray_origins: Float[Array, "*#batch 3"],
         ray_directions: Float[Array, "*#batch 3"],
         triangle_vertices: Float[Array, "*#batch num_triangles 3 3"],
         active_triangles: Bool[Array, "*#batch num_triangles"] | None = None,
-    ) -> tuple[Int[Array, " *batch"], Float[Array, " *batch"]]:
+    ) -> tuple[Int[Array, " *batch"], Float[Array, " *batch"], Float[Array, " *batch"]]:
         t, hit = ray_intersect_triangle(
             ray_origins[..., None, :],
             ray_directions[..., None, :],
@@ -1956,16 +1963,29 @@ def first_triangle_hit_by_ray(
             hit &= active_triangles
         t = jnp.where(hit, t, jnp.inf)
 
-        min_idx = jnp.argmin(t, axis=-1)
         min_t = jnp.min(t, axis=-1)
+        centers = jnp.mean(triangle_vertices, axis=-2)
+        diff = centers - ray_origins[..., None, :]
+        dist_sq = jnp.sum(diff * diff, axis=-1)
+        is_tied = hit & (t <= min_t[..., None] + tol)
+        score = jnp.where(is_tied, dist_sq, jnp.inf)
 
-        min_idx = jnp.where(jnp.isinf(min_t), -1, min_idx)
-        return min_idx, min_t
+        min_idx = jnp.argmin(score, axis=-1)
+        min_t = jnp.take_along_axis(t, min_idx[..., None], axis=-1).squeeze(axis=-1)
+        min_dist_sq = jnp.take_along_axis(score, min_idx[..., None], axis=-1).squeeze(
+            axis=-1
+        )
+
+        is_miss = jnp.isinf(min_t)
+        min_idx = jnp.where(is_miss, -1, min_idx)
+        return min_idx, min_t, min_dist_sq
 
     def body_fun(
         batch_index: Int[Array, ""],
-        carry: tuple[Int[Array, " *batch"], Float[Array, " *batch"]],
-    ) -> tuple[Int[Array, " *batch"], Float[Array, " *batch"]]:
+        carry: tuple[
+            Int[Array, " *batch"], Float[Array, " *batch"], Float[Array, " *batch"]
+        ],
+    ) -> tuple[Int[Array, " *batch"], Float[Array, " *batch"], Float[Array, " *batch"]]:
         start_index = batch_index * batch_size
         batch_of_triangle_vertices = jax.lax.dynamic_slice_in_dim(
             triangle_vertices,
@@ -1985,7 +2005,7 @@ def first_triangle_hit_by_ray(
             if active_triangles is not None
             else None
         )
-        indices, t = map_fn(
+        indices, t, dist_sq = map_fn(
             ray_origins,
             ray_directions,
             batch_of_triangle_vertices,
@@ -1993,19 +2013,16 @@ def first_triangle_hit_by_ray(
         )
         return reduce_fn(
             carry,
-            (indices + start_index, t),
+            (indices + start_index, t, dist_sq),
         )
 
     init_val = (
         -jnp.ones(batch, dtype=jnp.int32),
-        jnp.full(
-            batch,
-            jnp.inf,
-            dtype=jnp.result_type(ray_origins, ray_directions, triangle_vertices),
-        ),
+        jnp.full(batch, jnp.inf, dtype=dtype),
+        jnp.full(batch, jnp.inf, dtype=dtype),
     )
 
-    indices, t = jax.lax.fori_loop(
+    indices, t, dist_sq = jax.lax.fori_loop(
         0,
         num_batches,
         body_fun,
@@ -2013,17 +2030,18 @@ def first_triangle_hit_by_ray(
     )
 
     if rem > 0:
-        rem_indices, rem_t = map_fn(
+        rem_indices, rem_t, rem_dist_sq = map_fn(
             ray_origins,
             ray_directions,
             triangle_vertices[..., -rem:, :, :],
             active_triangles[..., -rem:] if active_triangles is not None else None,
         )
-        indices, t = reduce_fn(
-            (indices, t),
+        indices, t, _ = reduce_fn(
+            (indices, t, dist_sq),
             (
                 rem_indices + num_batches * batch_size,
                 rem_t,
+                rem_dist_sq,
             ),
         )
 

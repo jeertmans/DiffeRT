@@ -139,6 +139,9 @@ def _ray_intersect_any_triangle_kernel(
     output: wp.array[wp.bool],
 ) -> None:  # pragma: no cover
     tid = wp.tid()
+    if max_t[tid] <= 0.0:
+        output[tid] = False
+        return
     output[tid] = wp.mesh_query_ray_anyhit(
         mesh_id,
         ray_origins[tid],
@@ -183,8 +186,13 @@ def _first_triangle_hit_by_ray_kernel(
     output_dist: wp.array[wp.float32],
 ) -> None:  # pragma: no cover
     tid = wp.tid()
-    origin = ray_origins[tid] + ray_directions[tid] * epsilon
-    res = wp.mesh_query_ray(mesh_id, origin, ray_directions[tid], wp.inf)
+    d = ray_directions[tid]
+    if wp.length_sq(d) == 0.0:
+        output_face[tid] = -1
+        output_dist[tid] = wp.inf
+        return
+    origin = ray_origins[tid] + d * epsilon
+    res = wp.mesh_query_ray(mesh_id, origin, d, wp.inf)
     hit = res.result
     output_face[tid] = res.face if hit else -1
     output_dist[tid] = (res.t + epsilon) if hit else wp.inf

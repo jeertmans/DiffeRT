@@ -2124,7 +2124,12 @@ class TestMeshDiffraction:
         grad = jax.grad(loss)(vertices)
         assert jnp.all(jnp.isfinite(grad))
 
-    def test_warp_x64_jvp(self) -> None:
+    def test_warp_x64_jvp_and_large_coords_no_self_occlusion(self) -> None:
+        mesh = Mesh.box(2.0, 2.0, 2.0).translate(jnp.array([10_000.0, 0.0, 0.0]))
+        origin = jnp.array([10_000.0, 0.0, 0.0])
+        direction = jnp.array([0.0, 0.0, 0.5])
+        assert not bool(mesh.ray_intersect_any_triangle(origin, direction))
+
         with jax.enable_x64():
             m64 = Mesh.plane(
                 jnp.array([0.0, 0.0, 0.0], dtype=jnp.float64),
