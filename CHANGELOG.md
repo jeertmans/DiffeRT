@@ -29,6 +29,7 @@ with one *slight* but **important** difference:
 
 - Optimized `AllPathsFromDiGraphIter` DFS traversal by replacing per-step `VecDeque` adjacency clones with an allocation-free edge-index stack (by <gh-user:jeertmans>, in <gh-pr:590>).
 - Added allocation-free `write_next_path`, pre-allocated array/chunk collection, $O(1)$ `CompleteGraph` counting, and modulo-free iteration in `differt_core.geometry` path iterators (by <gh-user:jeertmans>, in <gh-pr:591>).
+- Optimized `differt_core.geometry.DiGraph` with `Arc`-backed copy-on-write storage, Rayon parallel construction/filtering, and GIL release via `py.allow_threads` (by <gh-user:jeertmans>, in <gh-pr:592>).
 
 (changelog-unreleased-fixed)=
 ### Fixed

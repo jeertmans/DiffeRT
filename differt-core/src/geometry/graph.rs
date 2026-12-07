@@ -1,9 +1,11 @@
+use std::{borrow::Cow, sync::Arc};
+
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2,
     ndarray::{Array2, ArrayView1, ArrayView2, Axis, parallel::prelude::*},
 };
 use pyo3::{
-    exceptions::{PyIndexError, PyValueError},
+    exceptions::{PyIndexError, PyOverflowError, PyValueError},
     prelude::*,
     types::PyType,
 };
@@ -318,9 +320,12 @@ pub mod complete {
             depth: usize,
             include_from_and_to: bool,
         ) -> Bound<'py, PyArray2<NodeId>> {
-            AllPathsFromCompleteGraphIter::new(self.clone(), from_, to, depth, include_from_and_to)
-                .collect_array()
-                .into_pyarray(py)
+            let graph = self.clone();
+            let array = py.allow_threads(move || {
+                AllPathsFromCompleteGraphIter::new(graph, from_, to, depth, include_from_and_to)
+                    .collect_array()
+            });
+            array.into_pyarray(py)
         }
 
         /// Return an iterator over all paths of length ``depth``
@@ -340,6 +345,9 @@ pub mod complete {
         /// Returns:
         ///     AllPathsFromCompleteGraphChunksIter:
         ///         An iterator over all paths, as array chunks.
+        ///
+        /// Raises:
+        ///     ValueError: If ``chunk_size`` is not strictly positive.
         #[pyo3(name = "all_paths_array_chunks")]
         #[pyo3(signature = (from_, to, depth, *, include_from_and_to = true, chunk_size = 1000))]
         #[pyo3(
@@ -625,8 +633,14 @@ pub mod complete {
             slf.next().map(|path| PyArray1::from_vec(py, path))
         }
 
-        fn __len__(&self) -> usize {
-            self.len()
+        fn __len__(&self) -> PyResult<usize> {
+            let len = self.len();
+            if len > isize::MAX as usize {
+                return Err(PyOverflowError::new_err(
+                    "Iterator length exceeds maximum Python sequence size",
+                ));
+            }
+            Ok(len)
         }
 
         /// Count the number of elements in this iterator by consuming it.
@@ -642,8 +656,23 @@ pub mod complete {
         ///     remaining length of this iterator, without consuming it, and will
         ///     also be faster as it does not need to perform any iteration.
         #[pyo3(name = "count")]
-        fn py_count(mut slf: PyRefMut<'_, Self>) -> usize {
-            slf.by_ref().count()
+        fn py_count(&mut self, py: Python<'_>) -> usize {
+            py.allow_threads(|| {
+                if self.visited.is_empty() {
+                    return 0;
+                }
+                if !self.overflowed {
+                    let remaining = self.paths_total_count.saturating_sub(self.paths_count);
+                    self.visited.clear();
+                    self.paths_count = self.paths_total_count;
+                    return remaining;
+                }
+                let mut n = 0usize;
+                while self.advance(None) {
+                    n += 1;
+                }
+                n
+            })
         }
     }
 
@@ -667,6 +696,11 @@ pub mod complete {
         fn size_hint(&self) -> (usize, Option<usize>) {
             self.iter.size_hint()
         }
+
+        #[inline]
+        fn count(self) -> usize {
+            self.iter.count()
+        }
     }
 
     impl ExactSizeIterator for AllPathsFromCompleteGraphChunksIter {}
@@ -678,15 +712,19 @@ pub mod complete {
             slf
         }
 
-        fn __next__<'py>(
-            mut slf: PyRefMut<'py, Self>,
-            py: Python<'py>,
-        ) -> Option<Bound<'py, PyArray2<NodeId>>> {
-            slf.iter.next().map(|paths| paths.into_pyarray(py))
+        fn __next__<'py>(&mut self, py: Python<'py>) -> Option<Bound<'py, PyArray2<NodeId>>> {
+            let chunk = py.allow_threads(|| self.iter.next());
+            chunk.map(|paths| paths.into_pyarray(py))
         }
 
-        fn __len__(&self) -> usize {
-            self.len()
+        fn __len__(&self) -> PyResult<usize> {
+            let len = self.len();
+            if len > isize::MAX as usize {
+                return Err(PyOverflowError::new_err(
+                    "Iterator length exceeds maximum Python sequence size",
+                ));
+            }
+            Ok(len)
         }
 
         /// Count the number of elements in this iterator by consuming it.
@@ -702,8 +740,29 @@ pub mod complete {
         ///     remaining length of this iterator, without consuming it, and will
         ///     also be faster as it does not need to perform any iteration.
         #[pyo3(name = "count")]
-        fn py_count(mut slf: PyRefMut<'_, Self>) -> usize {
-            slf.iter.by_ref().count()
+        fn py_count(&mut self, py: Python<'_>) -> usize {
+            py.allow_threads(|| {
+                let chunk_size = self.iter.chunk_size;
+                if chunk_size == 0 {
+                    return 0;
+                }
+                let inner = &mut self.iter.iter;
+                let remaining = if inner.visited.is_empty() {
+                    0
+                } else if !inner.overflowed {
+                    let r = inner.paths_total_count.saturating_sub(inner.paths_count);
+                    inner.visited.clear();
+                    inner.paths_count = inner.paths_total_count;
+                    r
+                } else {
+                    let mut n = 0usize;
+                    while inner.advance(None) {
+                        n += 1;
+                    }
+                    n
+                };
+                remaining.div_ceil(chunk_size)
+            })
         }
     }
 }
@@ -718,28 +777,29 @@ pub mod directed {
         /// List of list of edges,
         /// where edges[i] is the list of adjacent nodes
         /// of node i.
-        edges_list: Vec<Vec<NodeId>>,
+        edges_list: Arc<Vec<Vec<NodeId>>>,
         /// Per-node disconnected flags so `fast_mode=True` excludes paths
         /// ending at disconnected target nodes as well as starting from them.
-        disconnected: Vec<bool>,
+        disconnected: Arc<Vec<bool>>,
     }
 
     impl DiGraph {
         #[inline]
         pub fn empty(num_nodes: usize) -> Self {
             Self {
-                edges_list: vec![vec![]; num_nodes],
-                disconnected: vec![false; num_nodes],
+                edges_list: Arc::new(vec![vec![]; num_nodes]),
+                disconnected: Arc::new(vec![false; num_nodes]),
             }
+        }
+
+        #[inline]
+        pub fn get_adjacent_nodes(&self, node: NodeId) -> &[NodeId] {
+            self.edges_list[node].as_ref()
         }
 
         #[inline]
         pub fn is_disconnected(&self, node: NodeId) -> bool {
             self.disconnected.get(node).copied().unwrap_or(true)
-        }
-        #[inline]
-        pub fn get_adjacent_nodes(&self, node: NodeId) -> &[NodeId] {
-            self.edges_list[node].as_ref()
         }
 
         #[inline]
@@ -749,6 +809,7 @@ pub mod directed {
                 adjacency_matrix.is_square(),
                 "'adjacency_matrix' must be square"
             );
+            let num_nodes = adjacency_matrix.nrows();
             let edges_list = adjacency_matrix
                 .axis_iter(Axis(0))
                 .into_par_iter()
@@ -759,10 +820,9 @@ pub mod directed {
                 })
                 .collect();
 
-            let num_nodes = adjacency_matrix.nrows();
             Self {
-                edges_list,
-                disconnected: vec![false; num_nodes],
+                edges_list: Arc::new(edges_list),
+                disconnected: Arc::new(vec![false; num_nodes]),
             }
         }
 
@@ -779,10 +839,22 @@ pub mod directed {
             if let Some(to_adjacency) = to_adjacency {
                 #[cfg(not(tarpaulin_include))]
                 assert!(
-                    to_adjacency.len() == self.num_nodes(),
+                    to_adjacency.len() == from,
                     "'to_adjacency' must have exactly 'num_node' elements"
                 );
-                self.edges_list
+            }
+            if let Some(from_adjacency) = from_adjacency {
+                #[cfg(not(tarpaulin_include))]
+                assert!(
+                    from_adjacency.len() == from,
+                    "'from_adjacency' must have exactly 'num_node' elements"
+                );
+            }
+
+            let edges_list = Arc::make_mut(&mut self.edges_list);
+
+            if let Some(to_adjacency) = to_adjacency {
+                edges_list
                     .iter_mut()
                     .zip(to_adjacency)
                     .for_each(|(edges, &is_adjacent)| {
@@ -792,15 +864,10 @@ pub mod directed {
                     });
             } else {
                 // Every node is connected to `to`.
-                self.edges_list.iter_mut().for_each(|edges| edges.push(to));
+                edges_list.iter_mut().for_each(|edges| edges.push(to));
             }
 
             let mut from_edges: Vec<NodeId> = if let Some(from_adjacency) = from_adjacency {
-                #[cfg(not(tarpaulin_include))]
-                assert!(
-                    from_adjacency.len() == self.num_nodes(),
-                    "'from_adjacency' must have exactly 'num_node' elements"
-                );
                 (0..from)
                     .zip(from_adjacency)
                     .filter_map(
@@ -816,18 +883,77 @@ pub mod directed {
                 from_edges.push(to);
             }
 
-            self.edges_list.push(from_edges);
+            edges_list.push(from_edges);
 
             // `to` is not connected to any node
-            self.edges_list.push(vec![]);
-            self.disconnected.push(false);
-            self.disconnected.push(false);
+            edges_list.push(vec![]);
+
+            let disconnected = Arc::make_mut(&mut self.disconnected);
+            disconnected.push(false);
+            disconnected.push(false);
 
             (from, to)
         }
-    }
 
-    impl DiGraph {
+        pub fn disconnect_nodes(&mut self, nodes: Vec<usize>, fast_mode: bool) -> PyResult<()> {
+            let num_nodes = self.num_nodes();
+            for &i in &nodes {
+                if i >= num_nodes {
+                    return Err(PyIndexError::new_err(format!("Node {i} is out-of-bounds")));
+                }
+            }
+
+            let edges_list = Arc::make_mut(&mut self.edges_list);
+            let disconnected = Arc::make_mut(&mut self.disconnected);
+
+            for &i in &nodes {
+                edges_list[i].clear();
+                disconnected[i] = true;
+            }
+
+            if !fast_mode {
+                let disconnected_slice = disconnected.as_slice();
+                edges_list.par_iter_mut().for_each(|edge| {
+                    edge.retain(|&node| !disconnected_slice[node]);
+                });
+            }
+
+            Ok(())
+        }
+
+        pub fn filter_by_mask_slice(&mut self, mask: &[bool], fast_mode: bool) -> PyResult<()> {
+            let num_nodes = self.num_nodes();
+            if mask.len() > num_nodes {
+                return Err(PyValueError::new_err(format!(
+                    "'mask' length ({}) must be smaller than or equal to the number of nodes in \
+                     the graph ({})",
+                    mask.len(),
+                    num_nodes
+                )));
+            }
+
+            let edges_list = Arc::make_mut(&mut self.edges_list);
+            let disconnected = Arc::make_mut(&mut self.disconnected);
+
+            // Clear edges from nodes that should be disconnected
+            for (i, &keep_node) in mask.iter().enumerate() {
+                if !keep_node {
+                    edges_list[i].clear();
+                    disconnected[i] = true;
+                }
+            }
+
+            if !fast_mode {
+                let disconnected_slice = disconnected.as_slice();
+                // Remove references to disconnected nodes from all other nodes in parallel
+                edges_list.par_iter_mut().for_each(|edge_list| {
+                    edge_list.retain(|&node| !disconnected_slice[node]);
+                });
+            }
+
+            Ok(())
+        }
+
         #[inline]
         pub fn all_paths(
             &self,
@@ -904,14 +1030,16 @@ pub mod directed {
         #[pyo3(name = "from_adjacency_matrix")]
         #[pyo3(text_signature = "(cls, adjacency_matrix)")]
         fn py_from_adjacency_matrix(
-            _: Bound<'_, PyType>,
+            cls: Bound<'_, PyType>,
             adjacency_matrix: PyReadonlyArray2<'_, bool>,
         ) -> PyResult<Self> {
             let view = adjacency_matrix.as_array();
             if !view.is_square() {
                 return Err(PyValueError::new_err("'adjacency_matrix' must be square"));
             }
-            Ok(Self::from_adjacency_matrix(&view))
+            Ok(cls
+                .py()
+                .allow_threads(|| Self::from_adjacency_matrix(&view)))
         }
 
         /// Create a directed graph from a complete graph.
@@ -928,8 +1056,8 @@ pub mod directed {
         #[classmethod]
         #[pyo3(name = "from_complete_graph")]
         #[pyo3(text_signature = "(cls, graph)")]
-        fn py_from_complete_graph(_: Bound<'_, PyType>, graph: CompleteGraph) -> Self {
-            graph.into()
+        fn py_from_complete_graph(cls: Bound<'_, PyType>, graph: CompleteGraph) -> Self {
+            cls.py().allow_threads(|| graph.into())
         }
 
         /// Insert two additional nodes in the graph: ``from_`` and ``to``.
@@ -1016,29 +1144,16 @@ pub mod directed {
         /// Raises:
         ///     IndexError: If any of the specified nodes is not part
         ///         of the graph.
+        #[pyo3(name = "disconnect_nodes")]
         #[pyo3(signature = (*nodes, fast_mode=true))]
         #[pyo3(text_signature = "(self, *nodes, fast_mode=True)")]
-        pub fn disconnect_nodes(&mut self, mut nodes: Vec<usize>, fast_mode: bool) -> PyResult<()> {
-            let num_nodes = self.num_nodes();
-            for &i in &nodes {
-                if i >= num_nodes {
-                    return Err(PyIndexError::new_err(format!("Node {i} is out-of-bounds")));
-                }
-            }
-            for &i in &nodes {
-                self.edges_list[i].clear();
-                self.disconnected[i] = true;
-            }
-
-            if !fast_mode {
-                nodes.sort();
-
-                for edge in self.edges_list.iter_mut() {
-                    edge.retain(|node| nodes.binary_search(node).is_err());
-                }
-            }
-
-            Ok(())
+        fn py_disconnect_nodes(
+            &mut self,
+            py: Python<'_>,
+            nodes: Vec<usize>,
+            fast_mode: bool,
+        ) -> PyResult<()> {
+            py.allow_threads(|| self.disconnect_nodes(nodes, fast_mode))
         }
 
         /// Disconnect all nodes where the mask is False, keeping only
@@ -1073,33 +1188,13 @@ pub mod directed {
             mask: PyReadonlyArray1<bool>,
             fast_mode: bool,
         ) -> PyResult<()> {
-            let mask = mask.as_array();
-
-            if mask.len() > self.num_nodes() {
-                return Err(PyValueError::new_err(format!(
-                    "'mask' length ({}) must be smaller than or equal to the number of nodes in \
-                     the graph ({})",
-                    mask.len(),
-                    self.num_nodes()
-                )));
-            }
-
-            // Clear edges from nodes that should be disconnected
-            for (i, &keep_node) in mask.iter().enumerate() {
-                if !keep_node {
-                    self.edges_list[i].clear();
-                    self.disconnected[i] = true;
-                }
-            }
-
-            if !fast_mode {
-                // Remove references to disconnected nodes from all other nodes
-                for edge_list in self.edges_list.iter_mut() {
-                    edge_list.retain(|&node| if node < mask.len() { mask[node] } else { true });
-                }
-            }
-
-            Ok(())
+            let py = mask.py();
+            let view = mask.as_array();
+            let flat: Cow<'_, [bool]> = match view.as_slice() {
+                Some(slice) => Cow::Borrowed(slice),
+                None => Cow::Owned(view.iter().copied().collect()),
+            };
+            py.allow_threads(|| self.filter_by_mask_slice(flat.as_ref(), fast_mode))
         }
 
         /// Return an iterator over all paths of length ``depth``
@@ -1164,11 +1259,12 @@ pub mod directed {
                     "Node {from_} is out-of-bounds"
                 )));
             }
-            Ok(
-                AllPathsFromDiGraphIter::new(self.clone(), from_, to, depth, include_from_and_to)
+            let graph = self.clone();
+            let array = py.allow_threads(move || {
+                AllPathsFromDiGraphIter::new(graph, from_, to, depth, include_from_and_to)
                     .collect_array()
-                    .into_pyarray(py),
-            )
+            });
+            Ok(array.into_pyarray(py))
         }
 
         /// Return an iterator over all paths of length ``depth``
@@ -1220,13 +1316,21 @@ pub mod directed {
         #[inline]
         fn from(graph: CompleteGraph) -> Self {
             let num_nodes = graph.num_nodes;
-            let mut matrix = Array2::from_elem((num_nodes, num_nodes), true);
-            matrix
-                .diag_mut()
-                .into_iter()
-                .for_each(|entry| *entry = false);
+            let edges_list: Vec<Vec<NodeId>> = (0..num_nodes)
+                .into_par_iter()
+                .map(|i| {
+                    // Reserve one extra slot for `insert_from_and_to_nodes` pushing `to`.
+                    let mut row = Vec::with_capacity(num_nodes);
+                    row.extend(0..i);
+                    row.extend((i + 1)..num_nodes);
+                    row
+                })
+                .collect();
 
-            Self::from_adjacency_matrix(&matrix.view())
+            Self {
+                edges_list: Arc::new(edges_list),
+                disconnected: Arc::new(vec![false; num_nodes]),
+            }
         }
     }
 
@@ -1409,8 +1513,14 @@ pub mod directed {
         /// Returns:
         ///     int: The number of elements that this iterator contains.
         #[pyo3(name = "count")]
-        fn py_count(mut slf: PyRefMut<'_, Self>) -> usize {
-            slf.by_ref().count()
+        fn py_count(&mut self, py: Python<'_>) -> usize {
+            py.allow_threads(|| {
+                let mut n = 0usize;
+                while self.advance(None) {
+                    n += 1;
+                }
+                n
+            })
         }
     }
 
@@ -1429,6 +1539,11 @@ pub mod directed {
         fn next(&mut self) -> Option<Self::Item> {
             self.iter.next()
         }
+
+        #[inline]
+        fn count(self) -> usize {
+            self.iter.count()
+        }
     }
 
     #[cfg(not(tarpaulin_include))]
@@ -1438,11 +1553,9 @@ pub mod directed {
             slf
         }
 
-        fn __next__<'py>(
-            mut slf: PyRefMut<'py, Self>,
-            py: Python<'py>,
-        ) -> Option<Bound<'py, PyArray2<NodeId>>> {
-            slf.iter.next().map(|paths| paths.into_pyarray(py))
+        fn __next__<'py>(&mut self, py: Python<'py>) -> Option<Bound<'py, PyArray2<NodeId>>> {
+            let chunk = py.allow_threads(|| self.iter.next());
+            chunk.map(|paths| paths.into_pyarray(py))
         }
 
         /// Count the number of elements in this iterator by consuming it.
@@ -1453,8 +1566,18 @@ pub mod directed {
         /// Returns:
         ///     int: The number of elements that this iterator contains.
         #[pyo3(name = "count")]
-        fn py_count(mut slf: PyRefMut<'_, Self>) -> usize {
-            slf.iter.by_ref().count()
+        fn py_count(&mut self, py: Python<'_>) -> usize {
+            py.allow_threads(|| {
+                let chunk_size = self.iter.chunk_size;
+                if chunk_size == 0 {
+                    return 0;
+                }
+                let mut n = 0usize;
+                while self.iter.iter.advance(None) {
+                    n += 1;
+                }
+                n.div_ceil(chunk_size)
+            })
         }
     }
 }
