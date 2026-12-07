@@ -868,12 +868,13 @@ def test_triangles_visible_from_vertex_inside_box() -> None:
         "TX and RX should see different triangles of the inner mesh when not using the mask"
     )
 
-    # N.B.: the viewing frustum aligns with the inner box so it perfectly hit the edge of one additional triangle for TX and two for RX
-    assert visible_triangles_from_tx_ignore_mask.sum() == 11, (
-        "Should see 11 triangles from TX when ignoring mask"
+    # N.B.: closest-center tie-breaking resolves shared-edge ties to the 10
+    # physically visible triangles for both TX and RX.
+    assert visible_triangles_from_tx_ignore_mask.sum() == 10, (
+        "Should see 10 triangles from TX when ignoring mask"
     )
-    assert visible_triangles_from_rx_ignore_mask.sum() == 12, (
-        "Should see 12 triangles from RX when ignoring mask"
+    assert visible_triangles_from_rx_ignore_mask.sum() == 10, (
+        "Should see 10 triangles from RX when ignoring mask"
     )
 
 
@@ -1030,3 +1031,36 @@ def test_sized_iterator() -> None:
     with pytest.raises(TypeError, match=r"This iterator has no fixed length\."):
         len(it3)
     assert list(it3) == items
+
+
+def test_ray_triangle_parallel_batch_and_tiebreak() -> None:
+    tri = jnp.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]])
+    _, hit = ray_intersect_triangle(
+        jnp.array([[0.0, 0.0, 5.0]]),
+        jnp.array([[1.0, 0.0, 0.0]]),
+        tri,
+        epsilon=-1e-6,
+    )
+    assert not bool(hit[0])
+
+    vis = triangles_visible_from_vertex(jnp.ones((2, 3, 3)), tri, num_rays=10)
+    assert vis.shape == (2, 3, 1)
+
+    # Identical overlapping triangles: batch_size must not change selected index
+    dup_tris = jnp.concatenate((tri, tri, tri, tri), axis=0)
+    ro = jnp.array([[0.25, 0.25, 1.0]])
+    rd = jnp.array([[0.0, 0.0, -1.0]])
+    idx_a, _ = first_triangle_hit_by_ray(ro, rd, dup_tris, batch_size=1)
+    idx_b, _ = first_triangle_hit_by_ray(ro, rd, dup_tris, batch_size=4)
+    chex.assert_trees_all_equal(idx_a, idx_b)
+    assert int(idx_a[0]) == 0
+
+    # Broadcasted unbatched origin (3,) with batched directions (2, 3)
+    idx_bc, t_bc = first_triangle_hit_by_ray(
+        jnp.array([0.25, 0.25, 1.0]),
+        jnp.array([[0.0, 0.0, -1.0], [0.0, 0.0, 1.0]]),
+        dup_tris,
+    )
+    chex.assert_trees_all_equal(idx_bc, jnp.array([0, -1]))
+    chex.assert_trees_all_close(t_bc[0], 1.0)
+    assert bool(jnp.isinf(t_bc[1]))
