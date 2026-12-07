@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-changed)=
+### Changed
+
+- Optimized {meth}`Scene.from_mitsuba<differt.geometry.Scene.from_mitsuba>` to O(S) single-pass concatenation, batched {func}`min_distance_between_cells<differt.geometry.min_distance_between_cells>` to O(N) memory, and eliminated per-path host syncs in {meth}`TracedPaths.split_by_order<differt.geometry.TracedPaths.split_by_order>` (by <gh-user:jeertmans>, in <gh-pr:604>).
+
 (changelog-unreleased-fixed)=
 ### Fixed
 
