@@ -109,6 +109,9 @@ impl Scene {
                 }
             });
 
+            if material_name.is_some() {
+                other_mesh.clear_materials();
+            }
             other_mesh.set_face_color(color.as_ref());
             other_mesh.set_face_material(material_name);
 

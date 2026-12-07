@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-fixed)=
+### Fixed
+
+- Fixed OBJ homogeneous vertex scaling, polygon-to-triangle material offset alignment, deterministic `.mtl` ordering, and `Mesh::append` invariants in `differt_core.geometry.Mesh` (by <gh-user:jeertmans>, in <gh-pr:593>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 
