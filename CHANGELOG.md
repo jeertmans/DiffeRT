@@ -28,6 +28,7 @@ with one *slight* but **important** difference:
 ### Changed
 
 - Optimized {meth}`Scene.from_mitsuba<differt.geometry.Scene.from_mitsuba>` to O(S) single-pass concatenation, batched {func}`min_distance_between_cells<differt.geometry.min_distance_between_cells>` to O(N) memory, and eliminated per-path host syncs in {meth}`TracedPaths.split_by_order<differt.geometry.TracedPaths.split_by_order>` (by <gh-user:jeertmans>, in <gh-pr:604>).
+- Decoupled the forward mirror-image scan in {func}`image_method<differt.geometry.image_method>` from receiver batch dimensions and removed redundant `num_rx` mirror broadcasts in path solvers (by <gh-user:jeertmans>, in <gh-pr:608>).
 
 (changelog-unreleased-fixed)=
 ### Fixed

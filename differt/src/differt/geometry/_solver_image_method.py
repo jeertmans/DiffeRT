@@ -138,10 +138,16 @@ def intersection_of_ray_with_plane(
 
 
 def _forward(
-    previous_image: Float[Array, "3"],
-    mirror_vertex_and_normal: tuple[Float[Array, "3"], Float[Array, "3"]],
-) -> tuple[Float[Array, "3"], Float[Array, "3"]]:
-    # Perform forward pass on vertices by computing consecutive images.
+    previous_image: Float[Array, "*#batch 3"],
+    mirror_vertex_and_normal: tuple[
+        Float[Array, "*#batch 3"], Float[Array, "*#batch 3"]
+    ],
+) -> tuple[Float[Array, "*#batch 3"], Float[Array, "*#batch 3"]]:
+    """Perform one forward mirror-reflection step across a batch of paths.
+
+    Returns:
+        Carry and output tuple of mirrored image positions.
+    """
     mirror_vertex, mirror_normal = mirror_vertex_and_normal
     image = image_of_vertex_with_respect_to_mirror(
         previous_image,
@@ -152,14 +158,18 @@ def _forward(
 
 
 def _backward(
-    previous_intersection: Float[Array, "3"],
+    previous_intersection: Float[Array, "*#batch 3"],
     mirror_vertex_normal_and_image: tuple[
-        Float[Array, "3"],
-        Float[Array, "3"],
-        Float[Array, "3"],
+        Float[Array, "*#batch 3"],
+        Float[Array, "*#batch 3"],
+        Float[Array, "*#batch 3"],
     ],
-) -> tuple[Float[Array, "3"], Float[Array, "3"]]:
-    # Perform backward pass on images by computing the intersection with mirrors.
+) -> tuple[Float[Array, "*#batch 3"], Float[Array, "*#batch 3"]]:
+    """Perform one backward ray-plane intersection step across a batch of paths.
+
+    Returns:
+        Carry and output tuple of plane intersection points.
+    """
     mirror_vertex, mirror_normal, image = mirror_vertex_normal_and_image
 
     # Replace any non-finite previous intersection with zeros before subtraction
@@ -184,27 +194,6 @@ def _backward(
         intersection,
     )
     return intersection, intersection
-
-
-def _image_method(
-    from_vertex: Float[Array, "3"],
-    to_vertex: Float[Array, "3"],
-    mirror_vertices: Float[Array, "num_mirrors 3"],
-    mirror_normals: Float[Array, "num_mirrors 3"],
-) -> Float[Array, "num_mirrors 3"]:
-    _, images = jax.lax.scan(
-        _forward,
-        init=from_vertex,
-        xs=(mirror_vertices, mirror_normals),
-    )
-    _, paths = jax.lax.scan(
-        _backward,
-        init=to_vertex,
-        xs=(mirror_vertices, mirror_normals, images),
-        reverse=True,
-    )
-
-    return paths
 
 
 @jax.jit
@@ -354,21 +343,41 @@ def image_method(
     mirror_vertices = jnp.asarray(mirror_vertices)
     mirror_normals = jnp.asarray(mirror_normals)
 
-    if mirror_vertices.shape[-2] == 0:
-        # If there are no mirrors, return empty array.
-        batch = jnp.broadcast_shapes(
-            from_vertex.shape[:-1],
-            to_vertex.shape[:-1],
-            mirror_vertices.shape[:-2],
-            mirror_normals.shape[:-2],
-        )
-        dtype = jnp.result_type(from_vertex, to_vertex, mirror_vertices, mirror_normals)
-        return jnp.empty((*batch, 0, 3), dtype=dtype)
+    dtype = jnp.result_type(from_vertex, to_vertex, mirror_vertices, mirror_normals)
+    num_mirrors = mirror_vertices.shape[-2]
+    fwd_batch = jnp.broadcast_shapes(
+        from_vertex.shape[:-1],
+        mirror_vertices.shape[:-2],
+        mirror_normals.shape[:-2],
+    )
+    full_batch = jnp.broadcast_shapes(fwd_batch, to_vertex.shape[:-1])
 
-    return jnp.vectorize(
-        _image_method,
-        signature="(3),(3),(n,3),(n,3)->(n,3)",
-    )(from_vertex, to_vertex, mirror_vertices, mirror_normals)
+    if num_mirrors == 0:
+        # If there are no mirrors, return empty array.
+        return jnp.empty((*full_batch, 0, 3), dtype=dtype)
+
+    from_b = jnp.broadcast_to(from_vertex.astype(dtype), (*fwd_batch, 3))
+    mv_fwd = jnp.moveaxis(
+        jnp.broadcast_to(mirror_vertices.astype(dtype), (*fwd_batch, num_mirrors, 3)),
+        -2,
+        0,
+    )
+    mn_fwd = jnp.moveaxis(
+        jnp.broadcast_to(mirror_normals.astype(dtype), (*fwd_batch, num_mirrors, 3)),
+        -2,
+        0,
+    )
+    # Forward image chain depends only on (from_vertex, mirrors), never on to_vertex.
+    _, images = jax.lax.scan(_forward, init=from_b, xs=(mv_fwd, mn_fwd))
+
+    to_b = jnp.broadcast_to(to_vertex.astype(dtype), (*full_batch, 3))
+    _, paths = jax.lax.scan(
+        _backward,
+        init=to_b,
+        xs=(mv_fwd, mn_fwd, images),
+        reverse=True,
+    )
+    return jnp.moveaxis(paths, 0, -2)
 
 
 @overload
