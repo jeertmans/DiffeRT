@@ -9,7 +9,13 @@ fn _differt_core(m: Bound<'_, PyModule>) -> PyResult<()> {
     pyo3_log::init();
 
     let mut version = env!("CARGO_PKG_VERSION").to_string();
-    version = version.replace("-alpha", "a").replace("-beta", "b");
+    version = version
+        .replace("-alpha.", "a")
+        .replace("-alpha", "a0")
+        .replace("-beta.", "b")
+        .replace("-beta", "b0")
+        .replace("-rc.", "rc")
+        .replace("-rc", "rc0");
     m.add("__version__", version)?;
     let version_info = (
         env!("CARGO_PKG_VERSION_MAJOR").parse::<u32>().unwrap(),
