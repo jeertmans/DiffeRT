@@ -3293,3 +3293,16 @@ class Mesh(eqx.Module):
 
         batch_shape = vertex.shape[:-1]
         return out_visible.reshape(*batch_shape, num_triangles)
+
+
+def _canonical_diffraction_edges_mask(mesh: Mesh) -> Bool[Array, "num_triangles 3"]:
+    """Compute a half-edge mask keeping one canonical representative per manifold diffraction edge.
+
+    Returns:
+        Boolean mask selecting at most one half-edge per physical diffraction edge.
+    """
+    dedup_mesh = mesh if mesh.assume_unique_vertices else mesh.dedup_vertices()
+    adj_t, _ = dedup_mesh._connectivity()  # ruff: ignore[private-member-access]
+    edge_mask = dedup_mesh.diffraction_edges_mask
+    canonical_mask = jnp.arange(dedup_mesh.num_triangles)[:, None] < adj_t
+    return edge_mask & canonical_mask

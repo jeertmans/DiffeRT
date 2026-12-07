@@ -6,7 +6,7 @@ import equinox as eqx
 import jax.numpy as jnp
 from jaxtyping import Array, Bool, Int
 
-from ._mesh import Mesh
+from ._mesh import Mesh, _canonical_diffraction_edges_mask
 
 if TYPE_CHECKING:
     from differt.em import InteractionType
@@ -144,7 +144,14 @@ def interaction_sites_valid_mask(
 
     is_diffraction = sites.kind == InteractionType.DIFFRACTION
     safe_primitive = jnp.where(is_diffraction, sites.primitive, 0)
-    diffraction_valid = mesh.diffraction_edges_mask.ravel()[safe_primitive]
+    if mesh.num_triangles == 0:
+        diffraction_valid = jnp.zeros_like(is_diffraction)
+    else:
+        # Keep exactly one canonical half-edge per manifold edge (prim0 < adj_t)
+        # so each physical diffraction edge is not double-counted by its twin.
+        diffraction_valid = _canonical_diffraction_edges_mask(mesh).ravel()[
+            safe_primitive
+        ]
     return jnp.where(is_diffraction, diffraction_valid, True)
 
 
