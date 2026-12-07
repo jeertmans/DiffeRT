@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jaxtyping import Array, ArrayLike, Bool, Float, Int, Num, Shaped
 
 from differt.plotting import PlotOutput, draw_paths, reuse
@@ -678,22 +679,26 @@ class TracedPaths(eqx.Module):
             return [self.masked()] if masked else [self]
 
         path_orders = (self.interaction_types >= 0).sum(axis=-1)
-        flat_valid = valid.reshape(-1)
-        flat_orders = path_orders.reshape(-1)
-        flat_itypes = self.interaction_types.reshape(
-            -1, self.interaction_types.shape[-1]
-        )
-
-        valid_indices = jnp.nonzero(flat_valid)[0]
+        valid_np = np.asarray(valid.reshape(-1), dtype=bool)
+        orders_np = np.asarray(path_orders.reshape(-1))[valid_np]
 
         if by_interaction_type:
-            signatures: list[tuple[int, tuple[int, ...]]] = []
-            for idx in valid_indices:
-                idx_int = int(idx)
-                o = int(flat_orders[idx_int])
-                sig = tuple(int(x) for x in flat_itypes[idx_int, :o])
-                signatures.append((o, sig))
-            unique_sigs = sorted(set(signatures))
+            flat_itypes = self.interaction_types.reshape(
+                -1, self.interaction_types.shape[-1]
+            )
+            valid_itypes_np = np.asarray(flat_itypes)[valid_np]
+            # Normalize any entries at or beyond each path's order to -1
+            # so unique rows correspond 1-to-1 to (order, prefix_signature).
+            col_idx = np.arange(valid_itypes_np.shape[1])[None, :]
+            norm_itypes_np = np.where(col_idx < orders_np[:, None], valid_itypes_np, -1)
+            unique_rows = np.unique(norm_itypes_np, axis=0)
+            unique_sigs = sorted(
+                (
+                    int(np.sum(row >= 0)),
+                    tuple(int(x) for x in row[: int(np.sum(row >= 0))]),
+                )
+                for row in unique_rows
+            )
             if len(unique_sigs) <= 1 and (
                 len(unique_sigs) == 0 or unique_sigs[0][0] == self.order
             ):
@@ -729,7 +734,7 @@ class TracedPaths(eqx.Module):
                 )
             return [p.masked() for p in result] if masked else result
 
-        unique_orders = sorted({int(flat_orders[int(i)]) for i in valid_indices})
+        unique_orders = [int(o) for o in np.unique(orders_np)]
         if len(unique_orders) <= 1 and (
             len(unique_orders) == 0 or unique_orders[0] == self.order
         ):

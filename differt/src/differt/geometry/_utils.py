@@ -472,8 +472,13 @@ def fibonacci_lattice(
         cos_p_min = jnp.cos(p_min)
         cos_p_max = jnp.cos(p_max)
         denom = jnp.where(n > 1, n - 1, 1.0)
-        cos_lat = cos_p_min - (cos_p_min - cos_p_max) * (i / denom)
-        lat = jnp.arccos(cos_lat)
+        cos_lat = jnp.clip(
+            cos_p_min - (cos_p_min - cos_p_max) * (i / denom),
+            -1.0,
+            1.0,
+        )
+        sin_lat = jnp.sqrt(jnp.maximum(0.0, 1.0 - cos_lat * cos_lat))
+        lat = jnp.atan2(sin_lat, cos_lat)
 
         # Azimuthal angle uses the quasi-random fractional part to break
         # lattice alignment, mapped into the frustum's azimuthal range.
@@ -591,29 +596,38 @@ def min_distance_between_cells(
     """
     cell_vertices = jnp.asarray(cell_vertices)
     cell_ids = jnp.asarray(cell_ids)
+    flat_vertices = cell_vertices.reshape(-1, 3)
+    flat_ids = cell_ids.reshape(-1)
+    n = flat_vertices.shape[0]
+    if n == 0:
+        return jnp.empty(cell_ids.shape, dtype=cell_vertices.dtype)
 
-    def scan_fun(
-        _: None, vertex_and_cell_id: tuple[Float[Array, "3"], Int[Array, ""]]
-    ) -> tuple[None, Float[Array, ""]]:
+    def row_min_sq_dist(
+        vertex_and_cell_id: tuple[Float[Array, "3"], Int[Array, ""]],
+    ) -> Float[Array, ""]:
         vertex, cell_id = vertex_and_cell_id
-        min_dist = jnp.min(
-            jnp.linalg.norm(
-                cell_vertices - vertex,
-                axis=-1,
-            ),
+        diff = flat_vertices - vertex
+        sq_dist = jnp.sum(diff * diff, axis=-1)
+        return jnp.min(
+            sq_dist,
             initial=jnp.inf,
-            where=(cell_id != cell_ids),
+            where=(cell_id != flat_ids),
         )
-        return None, min_dist
 
-    return jax.lax.scan(
-        scan_fun,
-        init=None,
-        xs=(
-            cell_vertices.reshape(-1, 3),
-            cell_ids.reshape(-1),
-        ),
-    )[1].reshape(cell_ids.shape)
+    min_sq = jax.lax.map(
+        row_min_sq_dist,
+        (flat_vertices, flat_ids),
+        batch_size=min(512, n),
+    )
+    has_other = jnp.isfinite(min_sq)
+    is_pos = has_other & (min_sq > 0.0)
+    safe_sq = jnp.where(is_pos, min_sq, jnp.ones_like(min_sq))
+    min_dist = jnp.where(
+        has_other,
+        jnp.where(is_pos, jnp.sqrt(safe_sq), jnp.zeros_like(min_sq)),
+        jnp.inf,
+    )
+    return min_dist.reshape(cell_ids.shape)
 
 
 @overload

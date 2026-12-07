@@ -588,23 +588,47 @@ class Scene(eqx.Module):
 
             :meth:`from_sionna`
         """
-        mesh = Mesh.empty()
+        vertices_list: list[Float[Array, "num_vertices 3"]] = []
+        triangles_list: list[Int[Array, "num_triangles 3"]] = []
+        colors_list: list[Float[Array, "num_triangles 3"]] = []
+        face_materials_list: list[Int[Array, " num_triangles"]] = []
+        object_bounds_list: list[tuple[int, int]] = []
+        material_map: dict[str, int] = {}
+        vertex_offset = 0
+        triangle_offset = 0
 
         for shape in mi_scene.shapes():
             rm = shape.bsdf()
-            mesh += (
-                Mesh(
-                    vertices=shape.vertex_positions_buffer().jax().reshape(-1, 3),
-                    triangles=shape.faces_buffer().jax().astype(int).reshape(-1, 3),
-                )
-                .set_face_colors(jnp.asarray(rm.color))
-                .set_materials(f"itu_{rm.itu_type}")
-                .set_face_materials(0)
-            )
+            verts = shape.vertex_positions_buffer().jax().reshape(-1, 3)
+            tris = shape.faces_buffer().jax().astype(int).reshape(-1, 3)
+            num_tris = tris.shape[0]
+            mat_name = f"itu_{rm.itu_type}"
+            mat_idx = material_map.setdefault(mat_name, len(material_map))
 
-        return cls(
-            mesh=mesh,
+            vertices_list.append(verts)
+            triangles_list.append(tris + vertex_offset)
+            colors_list.append(
+                jnp.broadcast_to(
+                    jnp.asarray(rm.color, dtype=verts.dtype), (num_tris, 3)
+                )
+            )
+            face_materials_list.append(jnp.full((num_tris,), mat_idx, dtype=int))
+            object_bounds_list.append((triangle_offset, triangle_offset + num_tris))
+            vertex_offset += verts.shape[0]
+            triangle_offset += num_tris
+
+        if not vertices_list:
+            return cls(mesh=Mesh.empty())
+
+        mesh = Mesh(
+            vertices=jnp.concatenate(vertices_list, axis=0),
+            triangles=jnp.concatenate(triangles_list, axis=0),
+            face_colors=jnp.concatenate(colors_list, axis=0),
+            face_materials=jnp.concatenate(face_materials_list, axis=0),
+            material_names=tuple(material_map.keys()),
+            object_bounds=jnp.array(object_bounds_list, dtype=int),
         )
+        return cls(mesh=mesh)
 
     @classmethod
     def from_sionna(cls, sionna_scene: SionnaScene) -> Self:
