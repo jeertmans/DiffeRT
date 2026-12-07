@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2,
     ndarray::{Array2, ArrayView1, ArrayView2, Axis, parallel::prelude::*},
@@ -1143,8 +1141,8 @@ pub mod directed {
         to: NodeId,
         depth: usize,
         include_from_and_to: bool,
-        stack: Vec<VecDeque<NodeId>>,
         visited: Vec<NodeId>,
+        edge_indices: Vec<usize>,
     }
 
     impl AllPathsFromDiGraphIter {
@@ -1156,16 +1154,17 @@ pub mod directed {
             depth: usize,
             include_from_and_to: bool,
         ) -> Self {
-            let mut stack = Vec::with_capacity(depth);
             let mut visited = Vec::with_capacity(depth);
+            let mut edge_indices = Vec::with_capacity(depth);
+
             if depth >= 2
                 && from < graph.num_nodes()
                 && to < graph.num_nodes()
                 && !graph.is_disconnected(from)
                 && !graph.is_disconnected(to)
             {
-                stack.push(graph.get_adjacent_nodes(from).to_vec().into());
                 visited.push(from);
+                edge_indices.push(0);
             }
 
             Self {
@@ -1173,8 +1172,8 @@ pub mod directed {
                 to,
                 depth,
                 include_from_and_to,
-                stack,
                 visited,
+                edge_indices,
             }
         }
     }
@@ -1184,42 +1183,67 @@ pub mod directed {
 
         #[inline]
         fn next(&mut self) -> Option<Self::Item> {
-            // The current implementation was derived from
-            // the `all_simple_path` function from
-            // the petgraph Rust library.
-
-            // While we have nodes to visit
-            while let Some(children) = self.stack.last_mut() {
-                // Is it the last node we should add?
+            while let Some(&cur) = self.visited.last() {
                 if self.visited.len() + 1 >= self.depth {
-                    // If we can actually reach `to`
-                    if children.binary_search(&self.to).is_ok() {
-                        let path = if self.include_from_and_to {
-                            let mut path = self.visited.clone();
+                    let found = self
+                        .graph
+                        .get_adjacent_nodes(cur)
+                        .binary_search(&self.to)
+                        .is_ok();
+                    let path = if found {
+                        Some(if self.include_from_and_to {
+                            let mut path = Vec::with_capacity(self.depth);
+                            path.extend_from_slice(&self.visited);
                             path.push(self.to);
                             path
                         } else {
                             self.visited[1..].to_vec()
-                        };
-                        self.stack.pop();
-                        self.visited.pop();
-                        return Some(path);
-                    }
-                    // Otherwise, we quit the current node (second-last).
-                    else {
-                        self.stack.pop();
-                        self.visited.pop();
-                    }
-                }
-                // Else, try to visit one node deeper
-                else if let Some(child) = children.pop_front() {
-                    self.visited.push(child);
-                    self.stack
-                        .push(self.graph.get_adjacent_nodes(child).to_vec().into());
-                } else {
-                    // No more node to visit in children
-                    self.stack.pop();
+                        })
+                    } else {
+                        None
+                    };
                     self.visited.pop();
+                    self.edge_indices.pop();
+                    if path.is_some() {
+                        return path;
+                    }
+                    continue;
+                }
+
+                let idx_ref = self.edge_indices.last_mut().unwrap();
+                let adj = self.graph.get_adjacent_nodes(cur);
+                if *idx_ref < adj.len() {
+                    let child = adj[*idx_ref];
+                    *idx_ref += 1;
+
+                    if self.visited.len() + 2 == self.depth {
+                        if self
+                            .graph
+                            .get_adjacent_nodes(child)
+                            .binary_search(&self.to)
+                            .is_ok()
+                        {
+                            let path = if self.include_from_and_to {
+                                let mut path = Vec::with_capacity(self.depth);
+                                path.extend_from_slice(&self.visited);
+                                path.push(child);
+                                path.push(self.to);
+                                path
+                            } else {
+                                let mut path = Vec::with_capacity(self.depth.saturating_sub(2));
+                                path.extend_from_slice(&self.visited[1..]);
+                                path.push(child);
+                                path
+                            };
+                            return Some(path);
+                        }
+                    } else {
+                        self.visited.push(child);
+                        self.edge_indices.push(0);
+                    }
+                } else {
+                    self.visited.pop();
+                    self.edge_indices.pop();
                 }
             }
 
