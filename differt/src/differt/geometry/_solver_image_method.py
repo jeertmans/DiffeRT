@@ -124,14 +124,16 @@ def intersection_of_ray_with_plane(
     un = jnp.where(parallel, jnp.ones_like(un), un)
 
     t = vn / un
+    invalid = (parallel & (vn != 0.0)) | ~jnp.isfinite(t)
+    safe_t = jnp.where(invalid, jnp.zeros_like(t), t)
 
     shape = jnp.broadcast_shapes(ray_origin.shape, ray_direction.shape, t.shape)
     dtype = jnp.result_type(ray_origin, ray_direction, t)
 
     return jnp.where(
-        parallel & (vn != 0.0),
+        invalid,
         jnp.full(shape, jnp.inf, dtype=dtype),
-        ray_origin + ray_direction * t,
+        ray_origin + ray_direction * safe_t,
     )
 
 
@@ -160,17 +162,19 @@ def _backward(
     # Perform backward pass on images by computing the intersection with mirrors.
     mirror_vertex, mirror_normal, image = mirror_vertex_normal_and_image
 
-    # We avoid NaNs (caused by subtraction of two infinities) by replacing
-    # previous_intersections with zeros when they are infinite.
-    no_previous_intersection = jnp.isinf(previous_intersection)
-    previous_intersection = jnp.where(
+    # Replace any non-finite previous intersection with zeros before subtraction
+    # so inf - inf or 0 * inf can never produce NaN.
+    no_previous_intersection = ~jnp.all(
+        jnp.isfinite(previous_intersection), axis=-1, keepdims=True
+    )
+    safe_prev = jnp.where(
         no_previous_intersection,
         jnp.zeros_like(previous_intersection),
         previous_intersection,
     )
     intersection = intersection_of_ray_with_plane(
-        previous_intersection,
-        image - previous_intersection,
+        safe_prev,
+        image - safe_prev,
         mirror_vertex,
         mirror_normal,
     )

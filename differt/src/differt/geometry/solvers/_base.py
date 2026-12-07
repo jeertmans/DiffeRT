@@ -835,6 +835,13 @@ def _trace_path_candidates(
 
     # 3 - Identify invalid paths
 
+    # 3.0 - Sanitize non-finite paths first so inf - inf never creates NaNs
+    # in downstream ray_directions, inside_triangles, valid_sides, or occlusion.
+    is_finite = jnp.isfinite(full_paths).all(axis=(-1, -2))
+    full_paths = jnp.where(
+        is_finite[..., None, None], full_paths, jnp.zeros_like(full_paths)
+    )
+
     # [num_tx_vertices num_rx_vertices num_path_candidates order+1 3]
     ray_origins = full_paths[..., :-1, :]
     # [num_tx_vertices num_rx_vertices num_path_candidates order+1 3]
@@ -986,11 +993,72 @@ def _trace_path_candidates(
 
     # [num_tx_vertices num_rx_vertices num_path_candidates]
     if smoothing_factor is not None:
+        # Exclude each segment's own endpoint bounce primitive(s) so smooth
+        # sigmoid transitions at t=0 and t=1 never self-occlude valid bounces.
+        num_triangles = mesh.triangles.shape[0]
+        effective_mask = mesh._effective_mask()  # ruff: ignore[private-member-access]
+        if order > 0 and num_triangles > 0 and num_path_candidates > 0:
+            base_active = (
+                effective_mask
+                if effective_mask is not None
+                else jnp.ones((num_triangles,), dtype=bool)
+            )
+            seg_active_triangles = jnp.broadcast_to(
+                base_active, (num_path_candidates, order + 1, num_triangles)
+            )
+            cand_idx = jnp.arange(num_path_candidates)[:, None]
+            seg_idx = jnp.arange(order)[None, :]
+            surface_candidates = jnp.where(
+                active & ~is_diffraction,
+                jnp.clip(safe_path_candidates, 0, max(num_triangles - 1, 0)),
+                0,
+            )
+            # Bounce j touches segment j (ending at bounce j) and segment j+1 (starting at bounce j).
+            b_tri0 = jnp.where(
+                active,
+                jnp.where(
+                    is_diffraction, safe_path_candidates // 3, surface_candidates
+                ),
+                num_triangles,
+            )
+            seg_active_triangles = seg_active_triangles.at[
+                cand_idx, seg_idx, b_tri0
+            ].set(False, mode="drop")
+            seg_active_triangles = seg_active_triangles.at[
+                cand_idx, seg_idx + 1, b_tri0
+            ].set(False, mode="drop")
+            if mesh.assume_quads:
+                b_tri1 = jnp.where(
+                    active & ~is_diffraction, surface_candidates + 1, num_triangles
+                )
+                seg_active_triangles = seg_active_triangles.at[
+                    cand_idx, seg_idx, b_tri1
+                ].set(False, mode="drop")
+                seg_active_triangles = seg_active_triangles.at[
+                    cand_idx, seg_idx + 1, b_tri1
+                ].set(False, mode="drop")
+            if use_fermat:
+                _, _, _, primn_table = mesh._wedge_static_geometry()  # ruff: ignore[private-member-access]
+                b_trin = jnp.where(
+                    is_diffraction,
+                    primn_table[safe_path_candidates // 3, safe_path_candidates % 3],
+                    num_triangles,
+                )
+                seg_active_triangles = seg_active_triangles.at[
+                    cand_idx, seg_idx, b_trin
+                ].set(False, mode="drop")
+                seg_active_triangles = seg_active_triangles.at[
+                    cand_idx, seg_idx + 1, b_trin
+                ].set(False, mode="drop")
+            active_for_occlusion = seg_active_triangles
+        else:
+            active_for_occlusion = effective_mask
+
         blocked = ray_intersect_any_triangle(
             ray_origins,
             ray_directions,
             mesh.triangle_vertices,
-            active_triangles=mesh.mask,
+            active_triangles=active_for_occlusion,
             epsilon=epsilon,
             hit_tol=hit_tol,
             smoothing_factor=smoothing_factor,
@@ -1023,12 +1091,6 @@ def _trace_path_candidates(
         too_small = (too_small & segment_active).any(
             axis=-1
         )  # Any genuine path segment being too small
-
-    # 3.5 - Identify paths that are not finite
-    is_finite = jnp.isfinite(full_paths).all(axis=(-1, -2))
-    full_paths = jnp.where(
-        is_finite[..., None, None], full_paths, jnp.zeros_like(full_paths)
-    )
 
     if smoothing_factor is not None:
         mask = jnp.stack(

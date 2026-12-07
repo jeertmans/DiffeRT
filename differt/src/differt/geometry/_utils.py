@@ -1590,7 +1590,7 @@ def ray_intersect_any_triangle(
         if smoothing_factor is not None:
             return jnp.minimum(
                 hit, smoothing_function(hit_threshold - t, smoothing_factor)
-            ).sum(axis=-1, where=active_triangles)
+            ).max(axis=-1, initial=0.0, where=active_triangles)
         return ((t < hit_threshold) & hit).any(axis=-1, where=active_triangles)
 
     def reduce_fn(
@@ -1598,7 +1598,7 @@ def ray_intersect_any_triangle(
         right: Bool[Array, " *batch"] | Float[Array, " *batch"],
     ) -> Bool[Array, " *batch"] | Float[Array, " *batch"]:
         if smoothing_factor is not None:
-            return (left + right).clip(max=1.0)
+            return jnp.maximum(left, right)
         return left | right
 
     def body_fun(
