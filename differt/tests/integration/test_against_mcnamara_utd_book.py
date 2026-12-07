@@ -697,8 +697,8 @@ def test_eq_6_20_utd_diffraction_coefficients_sum() -> None:
     factor = -jnp.exp(-1j * jnp.pi / 4) / (
         2.0 * n * jnp.sqrt(2.0 * jnp.pi * k) * sin_beta_0
     )
-    D1 = -cot_times_f(phi_minus, n, k, L, "+")
-    D2 = -cot_times_f(phi_minus, n, k, L, "-")
+    D1 = cot_times_f(phi_minus, n, k, L, "+")
+    D2 = cot_times_f(phi_minus, n, k, L, "-")
     D3 = cot_times_f(phi_plus, n, k, L, "+")
     D4 = cot_times_f(phi_plus, n, k, L, "-")
 

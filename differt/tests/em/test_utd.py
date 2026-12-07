@@ -264,3 +264,14 @@ def test_lossy_diffraction_coefficients() -> None:
     grad_fn = jax.grad(sum_lossy_diff)
     grad_val = grad_fn(phi_i)
     assert not jnp.isnan(grad_val)
+
+
+def test_oblique_wedge_fresnel_angle() -> None:
+    ds_norm, _ = diffraction_coefficients(
+        50.0, 1.5, 0.5, 1.0, 10.0, sin_beta_0=1.0, n_r_o=2.5 - 0.1j, n_r_n=2.5 - 0.1j
+    )
+    ds_obl, _ = diffraction_coefficients(
+        50.0, 1.5, 0.5, 1.0, 10.0, sin_beta_0=0.5, n_r_o=2.5 - 0.1j, n_r_n=2.5 - 0.1j
+    )
+    assert jnp.isfinite(ds_obl)
+    assert not jnp.allclose(ds_obl, ds_norm * 2.0)

@@ -336,18 +336,10 @@ def diffraction_coefficients(
     phi_1 = phi_d_arr - phi_i_arr
     phi_2 = phi_d_arr + phi_i_arr
 
-    # Compute the four terms using the NaN-safe helper. The first pair
-    # (governing the incident shadow boundary) enters with the opposite
-    # sign from the second pair (governing the reflection shadow
-    # boundaries) -- confirmed against Sionna RT's own implementation
-    # (`RadioMaterial._diffraction_matrix`, which computes
-    # `d12 = -(d1 + d2)` before combining with `d3`/`d4`). Without this
-    # sign, D_1+D_2's shadow-boundary jump has the wrong sign and the
-    # total (GO + diffracted) field is discontinuous across the ISB,
-    # instead of compensating the geometrical-optics field's own jump
-    # there.
-    D_1 = -_cot_times_F(phi_1, n_arr, k, L_i_arr, "+")
-    D_2 = -_cot_times_F(phi_1, n_arr, k, L_i_arr, "-")
+    # Compute the four Kouyoumjian-Pathak / McNamara (Eq. 6.20) terms with
+    # canonical + signs: D_{s,h} = factor * (D_1 + D_2 + R_{n} D_3 + R_{o} D_4).
+    D_1 = _cot_times_F(phi_1, n_arr, k, L_i_arr, "+")
+    D_2 = _cot_times_F(phi_1, n_arr, k, L_i_arr, "-")
     D_3 = _cot_times_F(phi_2, n_arr, k, L_r_n_arr, "+")
     D_4 = _cot_times_F(phi_2, n_arr, k, L_r_o_arr, "-")
 
@@ -366,7 +358,7 @@ def diffraction_coefficients(
         r_s_o = jnp.full_like(k, -1.0, dtype=complex_dtype)
         r_p_o = jnp.full_like(k, 1.0, dtype=complex_dtype)
     else:
-        cos_theta_o = jnp.sin(phi_i_arr)
+        cos_theta_o = sin_beta_0_safe * jnp.sin(phi_i_arr)
         if d_o is None:
             r_s_o, r_p_o = reflection_coefficients(n_r_o, cos_theta_o)
         else:
@@ -389,7 +381,7 @@ def diffraction_coefficients(
         r_s_n = jnp.full_like(k, -1.0, dtype=complex_dtype)
         r_p_n = jnp.full_like(k, 1.0, dtype=complex_dtype)
     else:
-        cos_theta_n = jnp.sin(n_arr * jnp.pi - phi_d_arr)
+        cos_theta_n = sin_beta_0_safe * jnp.sin(n_arr * jnp.pi - phi_d_arr)
         if d_n is None:
             r_s_n, r_p_n = reflection_coefficients(n_r_n, cos_theta_n)
         else:

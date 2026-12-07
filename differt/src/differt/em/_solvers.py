@@ -624,12 +624,13 @@ def _diffraction_matrix_core(
     theta_in, phi_in = theta_hat[..., :-1, :], phi_hat_sph[..., :-1, :]
     theta_out, phi_out = theta_hat[..., 1:, :], phi_hat_sph[..., 1:, :]
 
-    in_rot = sp_rotation_matrix(theta_in, phi_in, phi_hat_prime, tau_hat_prime)
-    out_rot = sp_rotation_matrix(phi_hat_d, tau_hat_d, theta_out, phi_out)
+    # McNamara Eq. (6.16): E^d_{beta_0} = -D_s E^i_{beta_0'}, E^d_{phi} = -D_h E^i_{phi'}.
+    in_rot = sp_rotation_matrix(theta_in, phi_in, tau_hat_prime, phi_hat_prime)
+    out_rot = sp_rotation_matrix(tau_hat_d, phi_hat_d, theta_out, phi_out)
 
     zero = jnp.zeros_like(D_s)
     d_j = jnp.stack(
-        [jnp.stack([D_s, zero], axis=-1), jnp.stack([zero, D_h], axis=-1)],
+        [jnp.stack([-D_s, zero], axis=-1), jnp.stack([zero, -D_h], axis=-1)],
         axis=-2,
     )
 
