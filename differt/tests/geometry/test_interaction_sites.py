@@ -4,6 +4,7 @@ import jax.numpy as jnp
 import pytest
 
 from differt.em import InteractionType
+from differt.geometry import Scene
 from differt.geometry._interaction_sites import (
     build_interaction_sites,
     interaction_sites_mesh_mask,
@@ -77,10 +78,9 @@ def test_diffraction_valid_mask_selects_exactly_one_edge(wedge_mesh: Mesh) -> No
     )
     valid = interaction_sites_valid_mask(wedge_mesh, sites)
 
-    assert jnp.sum(valid) == 2  # the shared edge, seen from both half-edges
-
-    expected = wedge_mesh.diffraction_edges_mask.ravel()
-    chex.assert_trees_all_equal(valid, expected)
+    # Canonical half-edge deduplication keeps exactly one half-edge per physical edge.
+    assert jnp.sum(valid) == 1
+    assert jnp.all(valid <= wedge_mesh.diffraction_edges_mask.ravel())
 
 
 def test_reflection_sites_are_always_valid(wedge_mesh: Mesh) -> None:
@@ -96,9 +96,8 @@ def test_mixed_allowed_interactions_valid_mask(wedge_mesh: Mesh) -> None:
 
     num_primitives = wedge_mesh.num_primitives
     assert jnp.all(valid[:num_primitives])  # reflection sites
-    chex.assert_trees_all_equal(
-        valid[num_primitives:], wedge_mesh.diffraction_edges_mask.ravel()
-    )
+    assert jnp.sum(valid[num_primitives:]) == 1
+    assert jnp.all(valid[num_primitives:] <= wedge_mesh.diffraction_edges_mask.ravel())
 
 
 def test_empty_allowed_interactions_raises(wedge_mesh: Mesh) -> None:
@@ -146,3 +145,17 @@ def test_mesh_mask_diffraction_sites_always_active(wedge_mesh: Mesh) -> None:
     sites = build_interaction_sites(mesh, frozenset({InteractionType.DIFFRACTION}))
     active = interaction_sites_mesh_mask(mesh, sites)
     assert jnp.all(active)
+
+
+def test_diffraction_twin_half_edges_not_double_counted(wedge_mesh: Mesh) -> None:
+    scene = Scene(
+        mesh=wedge_mesh,
+        transmitters=jnp.array([[-1.0, 0.5, 0.5]]),
+        receivers=jnp.array([[2.0, 0.5, -0.5]]),
+    )
+    paths = scene.trace_paths(
+        order=1,
+        solver="exhaustive",
+        allowed_interactions=frozenset({InteractionType.DIFFRACTION}),
+    ).masked()
+    assert int(paths.num_valid_paths) == 1

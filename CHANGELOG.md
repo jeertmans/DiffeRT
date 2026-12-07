@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-fixed)=
+### Fixed
+
+- Fixed twin half-edge double-counting of diffraction paths ($2^d$ duplicates / $+6d\,\text{dB}$) by canonicalizing manifold diffraction edges (`prim0 < adj_t`) in `interaction_sites_valid_mask` (by <gh-user:jeertmans>, in <gh-pr:582>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 
