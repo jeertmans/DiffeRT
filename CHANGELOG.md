@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-changed)=
+### Changed
+
+- Optimized `AllPathsFromDiGraphIter` DFS traversal by replacing per-step `VecDeque` adjacency clones with an allocation-free edge-index stack (by <gh-user:jeertmans>, in <gh-pr:590>).
+
 (changelog-unreleased-fixed)=
 ### Fixed
 
