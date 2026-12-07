@@ -624,6 +624,9 @@ pub mod directed {
         /// where edges[i] is the list of adjacent nodes
         /// of node i.
         edges_list: Vec<Vec<NodeId>>,
+        /// Per-node disconnected flags so `fast_mode=True` excludes paths
+        /// ending at disconnected target nodes as well as starting from them.
+        disconnected: Vec<bool>,
     }
 
     impl DiGraph {
@@ -631,7 +634,13 @@ pub mod directed {
         pub fn empty(num_nodes: usize) -> Self {
             Self {
                 edges_list: vec![vec![]; num_nodes],
+                disconnected: vec![false; num_nodes],
             }
+        }
+
+        #[inline]
+        pub fn is_disconnected(&self, node: NodeId) -> bool {
+            self.disconnected.get(node).copied().unwrap_or(true)
         }
         #[inline]
         pub fn get_adjacent_nodes(&self, node: NodeId) -> &[NodeId] {
@@ -655,7 +664,11 @@ pub mod directed {
                 })
                 .collect();
 
-            Self { edges_list }
+            let num_nodes = adjacency_matrix.nrows();
+            Self {
+                edges_list,
+                disconnected: vec![false; num_nodes],
+            }
         }
 
         #[inline]
@@ -712,6 +725,8 @@ pub mod directed {
 
             // `to` is not connected to any node
             self.edges_list.push(vec![]);
+            self.disconnected.push(false);
+            self.disconnected.push(false);
 
             (from, to)
         }
@@ -917,6 +932,7 @@ pub mod directed {
             }
             for &i in &nodes {
                 self.edges_list[i].clear();
+                self.disconnected[i] = true;
             }
 
             if !fast_mode {
@@ -977,6 +993,7 @@ pub mod directed {
             for (i, &keep_node) in mask.iter().enumerate() {
                 if !keep_node {
                     self.edges_list[i].clear();
+                    self.disconnected[i] = true;
                 }
             }
 
@@ -1141,7 +1158,12 @@ pub mod directed {
         ) -> Self {
             let mut stack = Vec::with_capacity(depth);
             let mut visited = Vec::with_capacity(depth);
-            if depth >= 2 && from < graph.num_nodes() {
+            if depth >= 2
+                && from < graph.num_nodes()
+                && to < graph.num_nodes()
+                && !graph.is_disconnected(from)
+                && !graph.is_disconnected(to)
+            {
                 stack.push(graph.get_adjacent_nodes(from).to_vec().into());
                 visited.push(from);
             }

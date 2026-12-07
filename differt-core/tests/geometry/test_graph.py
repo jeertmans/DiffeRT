@@ -240,3 +240,10 @@ class TestDiGraph:
         it_ext = CompleteGraph(1).all_paths(1, 2, depth=3)
         assert len(it_ext) == 1
         assert it_ext.count() == 1
+
+    @pytest.mark.parametrize("fast_mode", [True, False])
+    def test_disconnect_target_node(self, fast_mode: bool) -> None:
+        graph = DiGraph.from_complete_graph(CompleteGraph(4))
+        graph.disconnect_nodes(3, fast_mode=fast_mode)
+        assert list(graph.all_paths(0, 3, depth=3)) == []
+        assert graph.all_paths(0, 3, depth=3).count() == 0
