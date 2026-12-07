@@ -196,3 +196,10 @@ class TestDiGraph:
         assert num_paths == num_nodes * (num_nodes - 1) ** (depth - 1)
         array = graph.all_paths_array(from_, to, depth + 2, include_from_and_to=False)
         assert array.shape == (num_paths, depth)
+
+    @pytest.mark.parametrize("depth", [0, 1])
+    def test_depth_less_than_2_terminates(self, depth: int) -> None:
+        graph = DiGraph.from_complete_graph(CompleteGraph(3))
+        assert list(graph.all_paths(0, 1, depth)) == []
+        assert graph.all_paths_array(0, 1, depth).shape == (0, depth)
+        assert list(graph.all_paths_array_chunks(0, 1, depth, chunk_size=2)) == []
