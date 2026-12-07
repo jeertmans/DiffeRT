@@ -863,7 +863,9 @@ class Scene(eqx.Module):
             and getattr(solver, "smoothing_factor", None) is not None
         ):
             warnings.warn(
-                f"Argument 'smoothing' is currently ignored when using {type(solver).__name__}.",
+                f"Candidate discovery in {type(solver).__name__} remains discrete "
+                "even when 'smoothing_factor' is set (smoothing applies only during "
+                "exact path tracing).",
                 UserWarning,
                 stacklevel=2,
             )

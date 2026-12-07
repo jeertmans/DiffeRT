@@ -498,15 +498,25 @@ class AbstractPathLauncher(AbstractPathSolver):
         """
         inside_scene = jnp.isfinite(t_hit)
         valid_rays = valid_rays & inside_scene
-        t_hit = jnp.where(inside_scene, t_hit, jnp.zeros_like(t_hit))
+        t_hit = jnp.where(valid_rays, t_hit, jnp.zeros_like(t_hit))
 
         ray_origins = ray_origins + t_hit[..., None] * ray_directions
-        mirror_normals = jnp.take(scene.mesh.normals, triangles, axis=0)
-        ray_directions = (
+        if scene.mesh.num_triangles == 0:
+            return ray_origins, jnp.zeros_like(ray_directions), valid_rays
+
+        safe_triangles = jnp.where(valid_rays, jnp.maximum(triangles, 0), 0)
+        mirror_normals = jnp.take(scene.mesh.normals, safe_triangles, axis=0)
+        reflected_directions = (
             ray_directions
             - 2.0
             * jnp.sum(ray_directions * mirror_normals, axis=-1, keepdims=True)
             * mirror_normals
+        )
+        # Zero dead-ray directions so subsequent BVH queries exit immediately.
+        ray_directions = jnp.where(
+            valid_rays[..., None],
+            reflected_directions,
+            jnp.zeros_like(ray_directions),
         )
         return ray_origins, ray_directions, valid_rays
 
@@ -630,14 +640,44 @@ class AbstractPathLauncher(AbstractPathSolver):
             )
 
         valid_rays = jnp.ones(ray_origins.shape[:-1], dtype=bool)
-        _, (path_candidates, vertices, masks) = jax.lax.scan(
-            scan_fun,
-            (ray_origins, ray_directions, valid_rays),
-            length=order + 1,
-        )
+        if order > 0:
+            (
+                (ray_origins, ray_directions, valid_rays),
+                (
+                    path_candidates,
+                    vertices,
+                    bounce_masks,
+                ),
+            ) = jax.lax.scan(
+                scan_fun,
+                (ray_origins, ray_directions, valid_rays),
+                length=order,
+            )
+            path_candidates = jnp.moveaxis(path_candidates, 0, -1)
+            vertices = jnp.moveaxis(vertices, 0, -2)
+        else:
+            path_candidates = jnp.empty((num_tx_vertices, num_rays, 0), dtype=jnp.int32)
+            vertices = jnp.empty(
+                (num_tx_vertices, num_rays, 0, 3), dtype=ray_origins.dtype
+            )
+            bounce_masks = jnp.empty(
+                (0, num_tx_vertices, num_rx_vertices, num_rays), dtype=bool
+            )
 
-        path_candidates = jnp.moveaxis(path_candidates[:-1, ...], 0, -1)
-        vertices = jnp.moveaxis(vertices[:-1, ...], 0, -2)
+        # Final segment to receivers without an extra unused bounce_rays call.
+        _, final_t_hit = scene.mesh.first_triangle_hit_by_ray(
+            ray_origins,
+            ray_directions,
+        )
+        final_mask = self.filter_rays(
+            scene,
+            ray_origins,
+            ray_directions,
+            rx_vertices,
+            final_t_hit,
+            valid_rays,
+        )
+        masks = jnp.concatenate((bounce_masks, final_mask[None, ...]), axis=0)
         masks = jnp.moveaxis(masks, 0, -1)
 
         vertices = assemble_path(
