@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import pytest
 
 from differt.em import InteractionType, Scattering, SpecularReflection
-from differt.geometry import Mesh, Scene
+from differt.geometry import Mesh, Scene, image_method
 from differt.geometry.solvers import (
     ExhaustivePathTracer,
     HybridPathTracer,
@@ -764,3 +764,12 @@ class TestHybridPathTracer:
         diff_count = (itypes == InteractionType.DIFFRACTION).sum(axis=-1)
         assert jnp.all(diff_count <= 1)
         assert jnp.any(diff_count == 1)
+
+
+def test_image_method_parallel_mirrors() -> None:
+    tx = jnp.array([0.0, 0.0, 1.0])
+    rx = jnp.array([1.0, 0.0, 1.0])
+    mv = jnp.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.0]])
+    mn = jnp.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]])
+    pts = image_method(tx, rx, mv, mn)
+    assert jnp.all(jnp.isfinite(pts))

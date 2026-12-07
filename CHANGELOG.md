@@ -38,6 +38,7 @@ with one *slight* but **important** difference:
 - Fixed polar/interior blind spots and `reduce=True` output shape in {func}`viewing_frustum<differt.geometry.viewing_frustum>` (by <gh-user:jeertmans>, in <gh-pr:601>).
 - Enforced quad-pair mask consistency across {class}`Mesh<differt.geometry.Mesh>` operations, fixed {meth}`Mesh.sample<differt.geometry.Mesh.sample>` and empty {attr}`Mesh.bounding_box<differt.geometry.Mesh.bounding_box>`, and made {meth}`Mesh.plane<differt.geometry.Mesh.plane>` JIT-safe for traced rotation angles (by <gh-user:jeertmans>, in <gh-pr:602>).
 - Made {meth}`TracedPaths.mask_duplicate_objects<differt.geometry.TracedPaths.mask_duplicate_objects>` and {meth}`TracedPaths.group_by_objects<differt.geometry.TracedPaths.group_by_objects>` interaction-type-aware and validity-prioritized, replaced O(B^2) cell grouping with O(B log B) sorting, and switched {meth}`Scene.compute_tx_mlm<differt.geometry.Scene.compute_tx_mlm>` to a 2-bit sparse Bloom signature without host syncs (by <gh-user:jeertmans>, in <gh-pr:603>).
+- Guarded parallel-mirror `NaN`s in {func}`image_method<differt.geometry.image_method>`, replaced additive smoothed occlusion with `.max` aggregation in {func}`ray_intersect_any_triangle<differt.geometry.ray_intersect_any_triangle>`, and excluded bounce endpoint triangles during smoothed path tracing (by <gh-user:jeertmans>, in <gh-pr:605>).
 
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
