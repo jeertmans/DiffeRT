@@ -110,3 +110,29 @@ class TestSionnaScene:
 
                 for shape in scene.shapes.values():
                     assert shape.material_id in scene.materials
+
+
+def test_download_sionna_scenes_cleans_temp_on_failure(
+    empty_folder: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailingResponse:
+        headers: ClassVar[dict[str, str]] = {"content-length": "10"}
+
+        def raise_for_status(self) -> None:
+            msg = "HTTP 500"
+            raise RuntimeError(msg)
+
+        def close(self) -> None:
+            return None
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            "differt.geometry._sionna.requests.get",
+            lambda *_args, **_kwargs: FailingResponse(),
+        )
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            download_sionna_scenes(folder=empty_folder, cached=False)
+
+    assert not empty_folder.exists() or list(empty_folder.iterdir()) == []
+    assert list(empty_folder.parent.glob("*.tar.gz")) == []

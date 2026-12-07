@@ -20,6 +20,84 @@ from tqdm.auto import tqdm
 SIONNA_SCENES_FOLDER = Path(__file__).parent / "scenes"
 
 
+def _download_archive(
+    url: str,
+    *,
+    timeout: float | tuple[float, float] | None,
+    chunk_size: int,
+    progress: bool,
+    leave: bool,
+) -> Path:
+    """Stream an archive URL into a temporary file on disk.
+
+    Returns:
+        Path to the downloaded temporary archive.
+    """
+    response = requests.get(url, stream=True, timeout=timeout)
+    try:
+        if hasattr(response, "raise_for_status"):
+            response.raise_for_status()
+        total = int(response.headers.get("content-length", 0))
+        with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as f:
+            tmp_path = Path(f.name)
+            with tqdm(
+                desc="Downloading Sionna's repository archive...",
+                total=total or None,
+                unit="iB",
+                unit_scale=True,
+                unit_divisor=1024,
+                disable=not progress,
+                leave=leave,
+            ) as bar:
+                for chunk in response.iter_content(chunk_size=chunk_size):
+                    if chunk:
+                        size = f.write(chunk)
+                        bar.update(size)
+        return tmp_path
+    finally:
+        if hasattr(response, "close"):
+            response.close()
+
+
+def _extract_archive(
+    tmp_path: Path,
+    folder: Path,
+    normalized_scenes_folder: str,
+) -> None:
+    """Extract the requested subfolder from a downloaded tar archive."""
+
+    def members(tar: tarfile.TarFile) -> Iterator[tarfile.TarInfo]:
+        for member in tar.getmembers():
+            if (
+                normalized_scenes_folder
+                and (index := member.path.find(normalized_scenes_folder)) >= 0
+            ):
+                rel = member.path[index + len(normalized_scenes_folder) :].lstrip("/")
+                if not rel:
+                    continue
+                member.path = rel
+                yield member
+            elif not normalized_scenes_folder:
+                yield member
+
+    with tarfile.open(tmp_path) as tar:
+        # tarfile added 'filter' parameter for security reasons.
+        if (
+            sys.version_info >= (3, 12)
+            or (sys.version_info.minor == 11 and sys.version_info.micro >= 4)
+            or (sys.version_info.minor == 10 and sys.version_info.micro >= 12)
+        ):
+            tar.extractall(path=folder, members=members(tar), filter="data")
+        else:  # pragma: no cover
+            msg = (
+                "You are using an old version of Python that doesn't include the 'filter' "
+                "parameter in 'tarfile.TarFile.extractall'. This can be a security issue, and we "
+                "recommend upgrading to a newer version of Python: 3.12, 3.11.4, or 3.10.12."
+            )
+            warnings.warn(msg, UserWarning, stacklevel=2)
+            tar.extractall(path=folder, members=members(tar))  # ruff: ignore[tarfile-unsafe-members]
+
+
 def download_sionna_scenes(
     branch_or_tag: str = "main",
     repo: str = "NVlabs/sionna-rt",
@@ -65,8 +143,17 @@ def download_sionna_scenes(
     """
     if isinstance(folder, str):
         folder = Path(folder)
+    folder = folder.resolve()
 
-    with FileLock(folder.with_name("scenes.lock")):
+    if cached and folder.exists():
+        return
+
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    normalized_scenes_folder = scenes_folder.strip("/")
+    if normalized_scenes_folder:
+        normalized_scenes_folder += "/"
+
+    with FileLock(folder.with_name(f"{folder.name}.lock")):
         if folder.exists():
             if cached:
                 return
@@ -74,53 +161,19 @@ def download_sionna_scenes(
             folder.rmdir()
 
         url = f"https://codeload.github.com/{repo}/tar.gz/{branch_or_tag}"
-
-        response = requests.get(url, stream=True, timeout=timeout)
-
-        stream = response.iter_content(chunk_size=chunk_size)
-        total = int(response.headers.get("content-length", 0))
-
-        def members(tar: tarfile.TarFile) -> Iterator[tarfile.TarInfo]:
-            for member in tar.getmembers():
-                if (index := member.path.find(scenes_folder)) >= 0:
-                    member.path = member.path[index + len(scenes_folder) :]
-                    yield member
-
-        with (
-            tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as f,
-            tqdm(
-                stream,
-                desc="Downloading Sionna's repository archive...",
-                total=total,
-                unit="iB",
-                unit_scale=True,
-                unit_divisor=chunk_size,
-                disable=not progress,
+        tmp_path: Path | None = None
+        try:
+            tmp_path = _download_archive(
+                url,
+                timeout=timeout,
+                chunk_size=chunk_size,
+                progress=progress,
                 leave=leave,
-            ) as bar,
-        ):
-            for chunk in stream:
-                size = f.write(chunk)
-                bar.update(size)
-
-            f.flush()
-
-            with tarfile.open(f.name) as tar:
-                # tarfile added 'filter' parameter for security reasons.
-                if (
-                    sys.version_info >= (3, 12)
-                    or (sys.version_info.minor == 11 and sys.version_info.micro >= 4)
-                    or (sys.version_info.minor == 10 and sys.version_info.micro >= 12)
-                ):
-                    tar.extractall(path=folder, members=members(tar), filter="data")
-                else:  # pragma: no cover
-                    msg = (
-                        "You are using an old version of Python that doesn't include the 'filter' "
-                        "parameter in 'tarfile.TarFile.extractall'. This can be a security issue, and we "
-                        "recommend upgrading to a newer version of Python: 3.12, 3.11.4, or 3.10.12."
-                    )
-                    warnings.warn(msg, UserWarning, stacklevel=2)
-                    tar.extractall(path=folder, members=members(tar))  # ruff: ignore[tarfile-unsafe-members]
+            )
+            _extract_archive(tmp_path, folder, normalized_scenes_folder)
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
 
 def list_sionna_scenes(*, folder: str | Path = SIONNA_SCENES_FOLDER) -> list[str]:
@@ -136,7 +189,12 @@ def list_sionna_scenes(*, folder: str | Path = SIONNA_SCENES_FOLDER) -> list[str
     if isinstance(folder, str):
         folder = Path(folder)
 
-    return [p.name for p in folder.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    if not folder.exists():
+        return []
+
+    return sorted(
+        p.name for p in folder.iterdir() if p.is_dir() and p.name != "__pycache__"
+    )
 
 
 def get_sionna_scene(
@@ -152,8 +210,7 @@ def get_sionna_scene(
         folder: Where scene files are stored.
 
     Returns:
-        The path, relative to the current working directory,
-        to the given ``scene.xml`` file.
+        The path to the given ``<scene_name>.xml`` file.
 
     Raises:
         ValueError: If scene does not exist.
@@ -164,8 +221,17 @@ def get_sionna_scene(
     p = folder / scene_name / f"{scene_name}.xml"
 
     if not p.exists():
-        scenes = ", ".join(list_sionna_scenes(folder=folder))
-        msg = f"Cannot find {scene_name = }! Available scenes are: {scenes}."
+        scenes = list_sionna_scenes(folder=folder)
+        if not scenes:
+            msg = (
+                f"Cannot find {scene_name = }! No scenes were found in '{folder}'. "
+                "Did you run 'download_sionna_scenes()' first?"
+            )
+        else:
+            msg = (
+                f"Cannot find {scene_name = }! Available scenes are: "
+                f"{', '.join(scenes)}."
+            )
         raise ValueError(
             msg,
         )
@@ -198,8 +264,8 @@ def main() -> None:  # pragma: no cover
     parser.add_argument(
         "-s",
         "--scenes-folder",
-        type=Path,
-        default="src/sionna/rt/scenes",
+        type=str,
+        default="src/sionna/rt/scenes/",
         help="the folder where the scenes are stored in the repository.",
     )
     parser.add_argument(
@@ -245,13 +311,19 @@ def main() -> None:  # pragma: no cover
     )
     args = parser.parse_args()
 
+    def _display_path(path: Path) -> Path:
+        try:
+            return path.resolve().relative_to(Path.cwd().resolve())
+        except ValueError:
+            return path
+
     if args.folder.exists():
         if not args.folder.is_dir():
-            msg = f"'{args.folder.relative_to(Path.cwd())}' exists and is not a directory."
+            msg = f"'{_display_path(args.folder)}' exists and is not a directory."
             parser.error(msg)
         if not args.cached and len(list(args.folder.iterdir())) > 0:
             if not args.force:
-                msg = f"'{args.folder.relative_to(Path.cwd())}' exists and is not empty, please clean it manually or set '--force'."
+                msg = f"'{_display_path(args.folder)}' exists and is not empty, please clean it manually or set '--force'."
                 parser.error(msg)
 
             import shutil  # ruff: ignore[import-outside-top-level]
@@ -260,6 +332,8 @@ def main() -> None:  # pragma: no cover
 
     download_sionna_scenes(
         branch_or_tag=args.ref,
+        repo=args.repo,
+        scenes_folder=args.scenes_folder,
         folder=args.folder,
         cached=args.cached,
         chunk_size=args.chunk_size,
