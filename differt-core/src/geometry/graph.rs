@@ -1044,8 +1044,10 @@ pub mod directed {
         ) -> Self {
             let mut stack = Vec::with_capacity(depth);
             let mut visited = Vec::with_capacity(depth);
-            stack.push(graph.get_adjacent_nodes(from).to_vec().into());
-            visited.push(from);
+            if depth >= 2 && from < graph.num_nodes() {
+                stack.push(graph.get_adjacent_nodes(from).to_vec().into());
+                visited.push(from);
+            }
 
             Self {
                 graph,
@@ -1070,7 +1072,7 @@ pub mod directed {
             // While we have nodes to visit
             while let Some(children) = self.stack.last_mut() {
                 // Is it the last node we should add?
-                if self.visited.len() + 1 == self.depth {
+                if self.visited.len() + 1 >= self.depth {
                     // If we can actually reach `to`
                     if children.binary_search(&self.to).is_ok() {
                         let path = if self.include_from_and_to {
