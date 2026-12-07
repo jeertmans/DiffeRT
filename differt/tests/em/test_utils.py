@@ -3,10 +3,11 @@ import chex
 import jax
 import jax.numpy as jnp
 import pytest
-from jaxtyping import Array, PRNGKeyArray
+from jaxtyping import Array, Float, PRNGKeyArray
 
 from differt.em import Dipole, c
 from differt.em._utils import (
+    _spherical_basis,
     fspl,
     length_to_delay,
     path_delay,
@@ -160,3 +161,23 @@ def test_fspl_vs_los(frequency: float, key: PRNGKeyArray) -> None:
     expected = -fspl(d, frequency, dB=True)
 
     chex.assert_trees_all_close(got, expected, rtol=2e-4)
+
+
+def test_spherical_basis_pole_gradients_and_near_normal_sp() -> None:
+    def basis_loss(k: Float[Array, "3"]) -> Float[Array, ""]:
+        th, ph = _spherical_basis(k)
+        return jnp.sum(th) + jnp.sum(ph)
+
+    for pole in (jnp.array([0.0, 0.0, 1.0]), jnp.array([0.0, 0.0, -1.0])):
+        assert jnp.all(jnp.isfinite(jax.grad(basis_loss)(pole)))
+
+    # Near-normal incidence triggers stable orthogonal fallback
+    k_i = jnp.array([1e-8, 0.0, -1.0])
+    k_i = k_i / jnp.linalg.norm(k_i)
+    k_r = jnp.array([1e-8, 0.0, 1.0])
+    k_r = k_r / jnp.linalg.norm(k_r)
+    n = jnp.array([0.0, 0.0, 1.0])
+    (e_is, e_ip), (e_rs, e_rp) = sp_directions(k_i, k_r, n)
+    for vec in (e_is, e_ip, e_rs, e_rp):
+        assert jnp.all(jnp.isfinite(vec))
+        chex.assert_trees_all_close(jnp.linalg.norm(vec), 1.0, atol=1e-5)

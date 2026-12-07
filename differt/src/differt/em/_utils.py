@@ -250,7 +250,8 @@ def sp_directions(
     normals = jnp.asarray(normals)
     e_i_s, e_i_s_norm = normalize(jnp.cross(k_i, normals), keepdims=True)
     # Alternative vectors if normal is parallel to k_i
-    normal_incidence = e_i_s_norm == 0.0
+    normal_tol = 1e-6
+    normal_incidence = e_i_s_norm < normal_tol
     e_i_s: Array = jnp.where(
         normal_incidence,
         perpendicular_vector(k_i),
@@ -343,16 +344,18 @@ def _spherical_basis(
     x = k[..., 0]
     y = k[..., 1]
     z = jnp.clip(k[..., 2], -1.0, 1.0)
-    theta = jnp.arccos(z)
-    phi = jnp.arctan2(y, x)
-
-    sin_theta = jnp.sin(theta)
-    cos_theta = jnp.cos(theta)
-    sin_phi = jnp.sin(phi)
-    cos_phi = jnp.cos(phi)
-
-    theta_hat = jnp.stack(
-        [cos_theta * cos_phi, cos_theta * sin_phi, -sin_theta], axis=-1
+    rho_sq = x * x + y * y
+    pole_tol = 1e-24
+    at_pole = rho_sq < pole_tol
+    rho = jnp.where(
+        at_pole,
+        jnp.zeros_like(rho_sq),
+        jnp.sqrt(jnp.where(at_pole, jnp.ones_like(rho_sq), rho_sq)),
     )
-    phi_hat = jnp.stack([-sin_phi, cos_phi, jnp.zeros_like(phi)], axis=-1)
+    rho_safe = jnp.where(at_pole, jnp.ones_like(rho), rho)
+    cos_phi = jnp.where(at_pole, jnp.ones_like(x), x / rho_safe)
+    sin_phi = jnp.where(at_pole, jnp.zeros_like(y), y / rho_safe)
+
+    theta_hat = jnp.stack([z * cos_phi, z * sin_phi, -rho], axis=-1)
+    phi_hat = jnp.stack([-sin_phi, cos_phi, jnp.zeros_like(z)], axis=-1)
     return theta_hat, phi_hat

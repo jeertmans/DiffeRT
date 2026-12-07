@@ -21,6 +21,8 @@ from ._utd import diffraction_coefficients
 from ._utils import _spherical_basis, sp_directions, sp_rotation_matrix
 from ._wavefront import _ASTIGMATIC_TUPLE_LEN, WavefrontState, propagate_wavefront
 
+_SIN_BETA_ZERO_TOL = 1e-24
+
 
 def _angle_on_0_2pi(
     x: Float[Array, " *batch"],
@@ -497,7 +499,8 @@ def _diffraction_matrix_core(
     # For a DIFFRACTION bounce, 'objects' holds a flat half-edge index
     # '3 * triangle_index + local_edge_index' (0, 1, or 2), rather than
     # a plain triangle index as for REFLECTION/TRANSMISSION.
-    half_edge_idx = paths.objects[..., 1:-1]
+    max_half_edge = max(3 * mesh.num_triangles - 1, 0)
+    half_edge_idx = jnp.clip(paths.objects[..., 1:-1], 0, max_half_edge)
     prim0_idx, local_edge_idx = (
         half_edge_idx // 3,
         half_edge_idx % 3,
@@ -548,8 +551,14 @@ def _diffraction_matrix_core(
         jnp.sum(ko_proj * n0, axis=-1),
     )
 
-    cos_beta_0 = jnp.clip(jnp.abs(jnp.sum(k_in * e_hat, axis=-1)), 0.0, 1.0)
-    sin_beta_0 = jnp.sqrt(1.0 - cos_beta_0**2)
+    cos_beta_0_sq = jnp.clip(jnp.sum(k_in * e_hat, axis=-1) ** 2, 0.0, 1.0)
+    sin_beta_0_sq = jnp.maximum(1.0 - cos_beta_0_sq, 0.0)
+    sin_zero = sin_beta_0_sq <= _SIN_BETA_ZERO_TOL
+    sin_beta_0 = jnp.where(
+        sin_zero,
+        jnp.zeros_like(sin_beta_0_sq),
+        jnp.sqrt(jnp.where(sin_zero, jnp.ones_like(sin_beta_0_sq), sin_beta_0_sq)),
+    )
 
     # The incident wavefront's radius of curvature at the diffraction
     # point is 's_prime' away from an ideal point source at the
