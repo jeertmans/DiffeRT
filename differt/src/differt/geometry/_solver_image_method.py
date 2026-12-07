@@ -452,7 +452,9 @@ def consecutive_vertices_are_on_same_side_of_mirror(
     dot_next = jnp.sum(d_next * mirror_normals, axis=-1)
 
     if smoothing_factor is not None:
-        return smoothing_function(
-            jnp.sign(dot_prev) * jnp.sign(dot_next), smoothing_factor
+        signed_margin = jnp.maximum(
+            jnp.minimum(dot_prev, dot_next),
+            jnp.minimum(-dot_prev, -dot_next),
         )
+        return smoothing_function(signed_margin, smoothing_factor)
     return jnp.sign(dot_prev) == jnp.sign(dot_next)

@@ -1,11 +1,17 @@
 import time
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import pytest
+from jaxtyping import Array, Float
 
 from differt.em import InteractionType, Scattering, SpecularReflection
-from differt.geometry import Mesh, Scene
+from differt.geometry import (
+    Mesh,
+    Scene,
+    consecutive_vertices_are_on_same_side_of_mirror,
+)
 from differt.geometry.solvers import (
     ExhaustivePathTracer,
     HybridPathTracer,
@@ -764,3 +770,20 @@ class TestHybridPathTracer:
         diff_count = (itypes == InteractionType.DIFFRACTION).sum(axis=-1)
         assert jnp.all(diff_count <= 1)
         assert jnp.any(diff_count == 1)
+
+
+def test_consecutive_vertices_same_side_smooth_grad() -> None:
+    mirror_v = jnp.array([[0.0, 0.0, 0.0]])
+    mirror_n = jnp.array([[0.0, 0.0, 1.0]])
+
+    def side_loss(z: Float[Array, ""]) -> Float[Array, ""]:
+        verts = jnp.array([[0.0, 0.0, 1.0], [0.5, 0.0, 0.0], [1.0, 0.0, z]])
+        return jnp.sum(
+            consecutive_vertices_are_on_same_side_of_mirror(
+                verts, mirror_v, mirror_n, smoothing_factor=1.0
+            )
+        )
+
+    g = jax.grad(side_loss)(jnp.asarray(0.2))
+    assert jnp.isfinite(g)
+    assert float(jnp.abs(g)) > 0.0
