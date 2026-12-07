@@ -185,6 +185,8 @@ exclude_lines = [
 precision = 2
 
 [tool.coverage.run]
+core = "sysmon"
+disable_warnings = ["no-sysmon"]
 omit = ["**/*/conftest.py"]
 
 [tool.docstrfmt]
@@ -198,6 +200,7 @@ preserve_adornments = true
 addopts = [
   "--jaxtyping-packages=differt,beartype.beartype(conf=beartype.BeartypeConf(strategy=beartype.BeartypeStrategy.On))",
   "--numprocesses=logical",
+  "--dist=loadscope",
   "--cov-report=xml",
   "--cov=differt/src/differt",
   "--cov=differt-core/python/differt_core",
@@ -213,7 +216,9 @@ addopts = [
 ]
 doctest_optionflags = ["NORMALIZE_WHITESPACE"]
 env = [
+  "JAX_COMPILATION_CACHE_DIR=.jax_cache",
   "JAX_DEBUG_NANS=True",
+  "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0",
   "JAX_PLATFORMS=cpu",
 ]
 filterwarnings = [

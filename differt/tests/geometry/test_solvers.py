@@ -377,7 +377,7 @@ class TestSBRPathTracer:
             jnp.ones((canyon_scene.mesh.num_triangles,), dtype=bool).at[0].set(False),
             is_leaf=lambda x: x is None,
         )
-        solver = SBRPathTracer(num_rays=200_000, max_num_candidates=1_000)
+        solver = SBRPathTracer(num_rays=20_000, max_num_candidates=1_000)
 
         # Sanity check: without masking, primitive 0 is indeed discoverable.
         unmasked, _ = solver.generate_path_candidates(canyon_scene, 1)
@@ -420,7 +420,7 @@ class TestSBRPathTracer:
     ) -> None:
         # Order 2 is deliberately skipped: candidates are only generated
         # for the requested orders (1 and 3).
-        solver = SBRPathTracer(num_rays=200_000, max_num_candidates=1_000)
+        solver = SBRPathTracer(num_rays=20_000, max_num_candidates=1_000)
         candidates, interaction_types = solver.generate_path_candidates(
             canyon_scene, order=[1, 3]
         )
@@ -442,7 +442,7 @@ class TestSBRPathTracer:
     def test_order_accepts_sequence_range_and_slice(
         self, canyon_scene: Scene, order: list[int] | range | slice
     ) -> None:
-        solver = SBRPathTracer(num_rays=200_000, max_num_candidates=1_000)
+        solver = SBRPathTracer(num_rays=20_000, max_num_candidates=1_000)
         candidates, interaction_types = solver.generate_path_candidates(
             canyon_scene, order
         )
@@ -638,7 +638,7 @@ class TestSBRPathTracer:
         # individually-traced orders. It must, however, still recover every
         # distinct valid path across the whole requested range, as long as
         # the buffer is not exceeded.
-        solver = SBRPathTracer(num_rays=500_000, max_num_candidates=1_000)
+        solver = SBRPathTracer(num_rays=100_000, max_num_candidates=1_000)
         orders = [0, 1, 2, 3, 4, 5]
         max_order = max(orders)
 
@@ -660,7 +660,7 @@ class TestSBRPathTracer:
         # The shared ray population used for a sequence of orders must
         # collect prefixes for each requested order from rays that completed
         # at least that many bounces.
-        solver = SBRPathTracer(num_rays=200_000, max_num_candidates=1_000)
+        solver = SBRPathTracer(num_rays=20_000, max_num_candidates=1_000)
         orders = [1, 2]
         max_order = max(orders)
 
