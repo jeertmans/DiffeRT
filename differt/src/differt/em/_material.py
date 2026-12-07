@@ -127,7 +127,14 @@ def _normalized_lobe(
     cos_psi = jnp.clip(jnp.sum(k_s * axis, axis=-1), -1.0, 1.0)
     alpha = jnp.asarray(alpha)
     c = (alpha + 1.0) / (4.0 * jnp.pi)
-    return c * ((1.0 + cos_psi) / 2.0) ** alpha
+    base = 0.5 * (1.0 + cos_psi)
+    is_zero = base <= 0.0
+    lobe = jnp.where(
+        is_zero,
+        jnp.zeros_like(base),
+        jnp.where(is_zero, jnp.ones_like(base), base) ** alpha,
+    )
+    return c * lobe
 
 
 class DirectivePattern(AbstractScatteringPattern):
