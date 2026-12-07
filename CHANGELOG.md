@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-fixed)=
+### Fixed
+
+- Fixed {func}`sample_points_in_bounding_box<differt.utils.sample_points_in_bounding_box>` to preserve `bounding_box.dtype` and guarded {func}`safe_divide<differt.utils.safe_divide>` against zero-denominator `NaN` gradients (by <gh-user:jeertmans>, in <gh-pr:576>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 

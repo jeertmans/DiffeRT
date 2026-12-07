@@ -1,7 +1,7 @@
 import chex
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, PRNGKeyArray
+from jaxtyping import Array, Float, PRNGKeyArray
 
 from differt.utils import (
     safe_divide,
@@ -79,3 +79,24 @@ def test_smoothing_function(key: PRNGKeyArray) -> None:
     got = smoothing_function(x, 1e8)
     expected = 0.5 * (jnp.sign(x) + 1)
     chex.assert_trees_all_equal(got, expected)
+
+
+def test_utils_dtypes_and_safe_divide_grad(key: PRNGKeyArray) -> None:
+    bb_f16 = jnp.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], dtype=jnp.float16)
+    pts = sample_points_in_bounding_box(bb_f16, (5,), key=key)
+    assert pts.dtype == jnp.result_type(bb_f16, float)
+
+    # Integer inputs to safe_divide yield floating dtype cleanly
+    res = safe_divide(
+        jnp.array([1, 2], dtype=jnp.int32), jnp.array([0, 2], dtype=jnp.int32)
+    )
+    assert jnp.issubdtype(res.dtype, jnp.floating)
+    chex.assert_trees_all_close(res, jnp.array([0.0, 1.0]))
+
+    # Reverse-mode grad of safe_divide(0, 0) must be finite
+    def div_loss(a: Float[Array, ""], b: Float[Array, ""]) -> Float[Array, ""]:
+        return safe_divide(a, b)
+
+    ga, gb = jax.grad(div_loss, argnums=(0, 1))(jnp.asarray(0.0), jnp.asarray(0.0))
+    assert jnp.isfinite(ga)
+    assert jnp.isfinite(gb)

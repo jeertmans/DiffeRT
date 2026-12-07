@@ -24,11 +24,13 @@ def sample_points_in_bounding_box(
         An array of points randomly sampled.
     """
     bounding_box = jnp.asarray(bounding_box)
+    dtype = jnp.result_type(bounding_box, float)
+    bounding_box = bounding_box.astype(dtype)
     amin = bounding_box[0, :]
     amax = bounding_box[1, :]
     scale = amax - amin
 
-    r = jax.random.uniform(key, shape=(*shape, 3))
+    r = jax.random.uniform(key, shape=(*shape, 3), dtype=dtype)
 
     return r * scale + amin
 
@@ -61,10 +63,11 @@ def safe_divide(
     num = jnp.asarray(num)
     den = jnp.asarray(den)
     shape = jnp.broadcast_shapes(num.shape, den.shape)
-    dtype = jnp.result_type(num, den)
+    dtype = jnp.result_type(num, den, float)
     zero_div = den == 0.0
-    den = jnp.where(zero_div, jnp.ones_like(den), den)
-    return jnp.where(zero_div, jnp.zeros(shape, dtype=dtype), num / den)
+    safe_num = jnp.where(zero_div, jnp.zeros_like(num, dtype=dtype), num.astype(dtype))
+    safe_den = jnp.where(zero_div, jnp.ones_like(den, dtype=dtype), den.astype(dtype))
+    return jnp.where(zero_div, jnp.zeros(shape, dtype=dtype), safe_num / safe_den)
 
 
 @jax.jit(inline=True)
