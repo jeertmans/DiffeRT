@@ -33,6 +33,7 @@ with one *slight* but **important** difference:
 ### Changed
 
 - Vectorized multi-range ITU material lookups under `jax.jit`, added an O(1) alias index to {class}`MaterialsDict<differt.em.MaterialsDict>`, shared precomputed ray/material/wavefront context in {class}`GeometricFieldSolver<differt.em.GeometricFieldSolver>`, and JIT-compiled {func}`compute_cir<differt.em.compute_cir>` (by <gh-user:jeertmans>, in <gh-pr:618>).
+- Skipped tracing and executing inactive interaction branches in {meth}`GeometricFieldSolver.transition_matrices<differt.em.GeometricFieldSolver.transition_matrices>` and {func}`propagate_wavefront<differt.em.propagate_wavefront>` when `interaction_types` is concrete (by <gh-user:jeertmans>, in <gh-pr:619>).
 
 (changelog-unreleased-fixed)=
 ### Fixed

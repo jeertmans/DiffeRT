@@ -5,6 +5,7 @@ from typing import Any, ClassVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jaxtyping import Array, ArrayLike, Bool, Complex, Float, Inexact, Int
 
 from differt.geometry._mesh import Mesh
@@ -1314,7 +1315,14 @@ class GeometricFieldSolver(AbstractFieldSolver):
                 and cls.transmission_matrix is GeometricFieldSolver.transmission_matrix
             ),
         }
-        active_supported = supported
+        is_traced_types = isinstance(interaction_types, jax.core.Tracer)
+        if is_traced_types:
+            active_supported = supported
+        else:
+            present_codes = {int(x) for x in np.unique(np.asarray(interaction_types))}
+            active_supported = frozenset(
+                it for it in supported if int(it) in present_codes
+            )
 
         uses_any_default = any(
             default_builtins.get(it, False) for it in active_supported

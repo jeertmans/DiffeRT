@@ -3,6 +3,7 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jaxtyping import Array, ArrayLike, Bool, Float, Int
 
 from differt.geometry._mesh import Mesh
@@ -537,9 +538,13 @@ def propagate_wavefront(
         A :class:`PathWavefront` instance carrying the final state, per-bounce incident
         curvatures, segment radii, and total spreading factor.
     """
+    interaction_types = paths.interaction_types
+    has_diffraction = isinstance(interaction_types, jax.core.Tracer) or bool(
+        np.any(np.asarray(interaction_types) == int(InteractionType.DIFFRACTION))
+    )
     return _propagate_wavefront_impl(
         paths,
         mesh,
         tx_wavefront,
-        has_diffraction=True,
+        has_diffraction=has_diffraction,
     )
