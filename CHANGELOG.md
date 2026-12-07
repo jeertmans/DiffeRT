@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-fixed)=
+### Fixed
+
+- Fixed Matplotlib, Plotly, and VisPy backend rendering bugs in {mod}`differt.plotting`, empty-mesh guards in {func}`draw_mesh<differt.plotting.draw_mesh>`, {meth}`Scene.plot<differt.geometry.Scene.plot>` marker labels, and `_Config` thread safety (by <gh-user:jeertmans>, in <gh-pr:581>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 

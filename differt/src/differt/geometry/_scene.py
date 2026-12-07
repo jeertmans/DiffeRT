@@ -1171,17 +1171,25 @@ class Scene(eqx.Module):
         Returns:
             The resulting plot output.
         """
-        tx_kwargs: dict[str, Any] = {"labels": "tx", **(tx_kwargs or {})}
-        rx_kwargs: dict[str, Any] = {"labels": "rx", **(rx_kwargs or {})}
-        mesh_kwargs: Mapping[str, Any] = {} if mesh_kwargs is None else mesh_kwargs
+        tx_count = self.transmitters.reshape(-1, 3).shape[0]
+        rx_count = self.receivers.reshape(-1, 3).shape[0]
+        tx_kwargs_dict: dict[str, Any] = {
+            "labels": ["tx"] * tx_count,
+            **(tx_kwargs or {}),
+        }
+        rx_kwargs_dict: dict[str, Any] = {
+            "labels": ["rx"] * rx_count,
+            **(rx_kwargs or {}),
+        }
+        mesh_kwargs_dict: Mapping[str, Any] = {} if mesh_kwargs is None else mesh_kwargs
 
         with reuse(pass_all_kwargs=True, **kwargs) as result:
             if self.transmitters.size > 0:
-                draw_markers(self.transmitters, **tx_kwargs)
+                draw_markers(self.transmitters, **tx_kwargs_dict)
 
             if self.receivers.size > 0:
-                draw_markers(self.receivers, **rx_kwargs)
+                draw_markers(self.receivers, **rx_kwargs_dict)
 
-            self.mesh.plot(**mesh_kwargs)
+            self.mesh.plot(**mesh_kwargs_dict)
 
         return result
