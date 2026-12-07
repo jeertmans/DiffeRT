@@ -254,12 +254,12 @@ def _solve_mixed_interaction_paths(
     # done for trailing '-1' placeholders: both the image (forward
     # pass) and the intersection point (backward pass) of the recursion
     # then collapse to the receiver itself.
-    object_origin_for_solve = jnp.where(
-        is_bending_for_solve[None, ..., None],
-        object_origin[None, ...],
-        rx_vertices[:, None, None, :],
-    )
     if use_fermat:
+        object_origin_for_solve = jnp.where(
+            is_bending_for_solve[None, ..., None],
+            object_origin[None, ...],
+            rx_vertices[:, None, None, :],
+        )
         object_vectors_for_solve = jnp.where(
             is_bending_for_solve[None, ..., None, None],
             object_vectors[None, ...],
@@ -288,15 +288,17 @@ def _solve_mixed_interaction_paths(
             **fermat_call_kwargs,
         )
     else:
+        # Zeroing mirror normals on non-bending slots makes image_method
+        # collapse them to rx_vertices without broadcasting mirrors across num_rx.
         object_normal_for_solve = jnp.where(
-            is_bending_for_solve[None, ..., None],
-            object_normal[None, ...],
-            jnp.zeros_like(object_normal)[None, ...],
+            is_bending_for_solve[..., None],
+            object_normal,
+            jnp.zeros_like(object_normal),
         )
         solved = image_method(
             tx_vertices[:, None, None, :],
             rx_vertices[None, :, None, :],
-            object_origin_for_solve,
+            object_origin,
             object_normal_for_solve,
         )
 

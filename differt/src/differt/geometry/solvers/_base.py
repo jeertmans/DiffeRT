@@ -884,32 +884,20 @@ def _trace_path_candidates(
             needs_splice=needs_splice,
         )
     else:
-        # Placeholder interactions must not contribute any actual reflection.
-        # We replace their mirror by the (receiver-dependent) infinite plane
-        # that goes through the receiver: because the receiver trivially lies
-        # on that plane, both the image (forward pass) and the intersection
-        # point (backward pass) of the image method recursion collapse to the
-        # receiver itself, for every placeholder position. As placeholders
-        # only ever appear as a trailing suffix (checked above), this exactly
-        # produces a path that reaches the receiver after its last genuine
-        # interaction, then stays there for the remaining (padded) positions.
-        # [num_rx_vertices num_path_candidates order 3]
-        mirror_vertices_for_image_method = jnp.where(
-            active[None, ..., None],
-            mirror_vertices[None, ...],
-            rx_vertices[:, None, None, :],
-        )
+        # Zeroing mirror normals on placeholder ('-1') slots makes image_method
+        # collapse them to rx_vertices without broadcasting mirrors across num_rx.
+        # [num_path_candidates order 3]
         mirror_normals_for_image_method = jnp.where(
-            active[None, ..., None],
-            mirror_normals[None, ...],
-            jnp.zeros_like(mirror_normals)[None, ...],
+            active[..., None],
+            mirror_normals,
+            jnp.zeros_like(mirror_normals),
         )
 
         # [num_tx_vertices num_rx_vertices num_path_candidates order 3]
         paths = image_method(
             tx_vertices[:, None, None, :],
             rx_vertices[None, :, None, :],
-            mirror_vertices_for_image_method,
+            mirror_vertices,
             mirror_normals_for_image_method,
         )
         full_paths = assemble_path(
