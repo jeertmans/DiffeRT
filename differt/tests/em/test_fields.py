@@ -457,3 +457,9 @@ def test_out_of_range_itu_material_power_mask_and_jones_vectors() -> None:
     )
     assert float(jnp.abs(f_co[0])) > 0.0
     chex.assert_trees_all_close(f_cross, jnp.array([0.0 + 0j]), atol=1e-6)
+
+    # Multi-range ITU material works under jax.jit
+    jitted_props = jax.jit(materials["Concrete"].properties)
+    eps_r, sigma = jitted_props(jnp.array([3.5e9, 150e9]))
+    assert jnp.all(eps_r > 1.0)
+    assert jnp.all(sigma > 0.0)
