@@ -307,9 +307,19 @@ def test_itu_materials(subtests: SubTests, tmp_path: Path) -> None:
                 chex.assert_trees_all_close(got_color, expected_color, atol=1e-6)
 
         # We multiply by 1.1 to avoid checking on freq. limits, because Sionna will fail
-        for f in 1.1 * np.logspace(9 - 2, 9 + 3, 21):
-            differt_mat_relative_permittivity = differt_mat.relative_permittivity(f)
-            differt_mat_conductivity = differt_mat.conductivity(f)
+        freqs = 1.1 * np.logspace(9 - 2, 9 + 3, 21)
+        eps_arr, sig_arr = differt_mat.properties(jnp.asarray(freqs))
+        eps_np = np.asarray(eps_arr)
+        sig_np = np.asarray(sig_arr)
+        chex.assert_trees_all_close(
+            differt_mat.relative_permittivity(float(freqs[0])), eps_np[0]
+        )
+        chex.assert_trees_all_close(
+            differt_mat.conductivity(float(freqs[0])), sig_np[0]
+        )
+        for idx, f in enumerate(freqs):
+            differt_mat_relative_permittivity = eps_np[idx]
+            differt_mat_conductivity = sig_np[idx]
             differt_out_of_range = (
                 differt_mat_relative_permittivity,
                 differt_mat_conductivity,

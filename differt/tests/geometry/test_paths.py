@@ -301,7 +301,10 @@ class TestTracedPaths:
 
             if same_objects.shape[0] > 1:
                 at_least_one_test = True
-                chex.assert_trees_all_equal(*same_objects)
+                chex.assert_trees_all_equal(
+                    same_objects,
+                    jnp.broadcast_to(same_objects[:1], same_objects.shape),
+                )
 
         assert at_least_one_test, "This test is useless, please remove."
 

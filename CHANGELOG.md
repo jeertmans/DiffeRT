@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-chore)=
+### Chore
+
+- Reduced Python test-suite runtime without losing coverage by enabling PEP 669 `sysmon` coverage, `pytest-xdist` `--dist=loadscope`, persistent JAX compilation caching (`.jax_cache/`), and vectorized/leaner test checks (by <gh-user:jeertmans>, in <gh-pr:574>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 

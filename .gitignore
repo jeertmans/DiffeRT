@@ -29,6 +29,7 @@ differt/src/differt/geometry/scenes/
 
 .benchmarks/
 .coverage*
+.jax_cache/
 coverage.xml
 
 .fileid.db
