@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::BufReader,
     path::{Path, PathBuf},
@@ -95,6 +96,11 @@ impl Mesh {
                 }) as isize;
         }
         -1
+    }
+
+    pub(crate) fn clear_materials(&mut self) {
+        self.material_names.clear();
+        self.face_materials = None;
     }
 
     pub(crate) fn set_face_color(&mut self, color: Option<&[f32; 3]>) {
@@ -262,17 +268,27 @@ impl Mesh {
                 .push([v0 + index_offset, v1 + index_offset, v2 + index_offset]);
         }
 
-        other.triangles.clear();
+        let new_num_triangles = self.triangles.len();
 
-        self.object_bounds
-            .get_or_insert_with(|| {
-                if bound_offset > 0 {
-                    vec![[0, bound_offset]]
-                } else {
-                    vec![]
-                }
-            })
-            .push([bound_offset, self.triangles.len()]);
+        let self_bounds = self.object_bounds.get_or_insert_with(|| {
+            if bound_offset > 0 {
+                vec![[0, bound_offset]]
+            } else {
+                vec![]
+            }
+        });
+
+        if let Some(other_bounds) = other.object_bounds.as_ref() {
+            self_bounds.reserve(other_bounds.len());
+            for &[start, end] in other_bounds.iter() {
+                self_bounds.push([start + bound_offset, end + bound_offset]);
+            }
+        } else {
+            self_bounds.push([bound_offset, new_num_triangles]);
+        }
+
+        // Leave `other` in a valid, empty state.
+        *other = Self::default();
     }
 
     /// Load a triangle mesh from a Wavefront .obj file.
@@ -407,13 +423,21 @@ impl From<RawObj> for Mesh {
     fn from(mut raw_obj: RawObj) -> Self {
         use obj::raw::object::Polygon::*;
 
-        let vertices = raw_obj
+        let vertices: Vec<[f32; 3]> = raw_obj
             .positions
             .into_iter()
-            .map(|(x, y, z, _)| [x, y, z])
+            .map(|(x, y, z, w)| {
+                if w != 0.0 && w != 1.0 {
+                    [x / w, y / w, z / w]
+                } else {
+                    [x, y, z]
+                }
+            })
             .collect();
 
         let mut triangles = Vec::with_capacity(raw_obj.polygons.len());
+        let mut poly_tri_offsets = Vec::with_capacity(raw_obj.polygons.len() + 1);
+        poly_tri_offsets.push(0);
 
         for polygon in raw_obj.polygons {
             match polygon {
@@ -430,45 +454,54 @@ impl From<RawObj> for Mesh {
                     triangles.push([v[0].0, v[1].0, v[2].0]);
                 },
                 _ => {
-                    log::info!("Skipping a polygon because it is not a triangle.")
+                    log::info!("Skipping a polygon because it does not have 3 vertices.")
+                },
+            }
+            poly_tri_offsets.push(triangles.len());
+        }
+
+        // Remove the empty-name default group for ungrouped polygons so it never
+        // triggers a spurious missing-material warning.
+        raw_obj.meshes.remove("");
+
+        let mut materials = IndexMap::new();
+        for material_file in raw_obj.material_libraries {
+            match File::open(&material_file) {
+                Ok(file) => {
+                    match obj::raw::material::parse_mtl(BufReader::new(file)) {
+                        Ok(raw_mat) => {
+                            // Sort keys so `material_names` and `face_materials`
+                            // are deterministic across processes.
+                            let sorted: BTreeMap<_, _> = raw_mat.materials.into_iter().collect();
+                            for (material_name, material) in sorted {
+                                materials.insert(material_name, material);
+                            }
+                        },
+                        Err(e) => {
+                            log::warn!(
+                                "An error occurred when parsing MTL file {material_file:#?}: {e}."
+                            );
+                        },
+                    }
+                },
+                Err(e) => {
+                    log::warn!(
+                        "An error occurred when trying to read MTL file {material_file:#?}: {e}."
+                    );
                 },
             }
         }
 
-        if !raw_obj.material_libraries.is_empty() && !raw_obj.meshes.is_empty() {
-            let mut materials = IndexMap::new();
+        let has_mtl = !materials.is_empty();
+        let has_named_groups = !raw_obj.meshes.is_empty();
 
-            for material_file in raw_obj.material_libraries {
-                match File::open(&material_file) {
-                    Ok(file) => {
-                        match obj::raw::material::parse_mtl(BufReader::new(file)) {
-                            Ok(raw_mat) => {
-                                for (material_name, material) in raw_mat.materials {
-                                    materials.insert(material_name, material);
-                                }
-                            },
-                            Err(e) => {
-                                log::warn!(
-                                    "An error occurred when parsing MTL file {material_file:#?}: \
-                                     {e}."
-                                );
-                            },
-                        }
-                    },
-                    Err(e) => {
-                        log::warn!(
-                            "An error occurred when trying to read MTL file {material_file:#?}: \
-                             {e}."
-                        );
-                    },
-                }
-            }
-
-            let mut face_colors = vec![[0.0, 0.0, 0.0]; triangles.len()];
-            let mut face_materials = vec![-1; triangles.len()];
+        if has_mtl || has_named_groups {
+            let mut face_colors = has_mtl.then(|| vec![[0.0, 0.0, 0.0]; triangles.len()]);
+            let mut face_materials = vec![-1isize; triangles.len()];
             let mut material_names = Vec::new();
 
-            for (material_index, (material_name, material)) in materials.into_iter().enumerate() {
+            for (material_name, material) in materials {
+                let material_index = material_names.len() as isize;
                 if let Some(group) = raw_obj.meshes.remove(&material_name) {
                     use obj::raw::material::MtlColor;
                     let material_color = if let Some(MtlColor::Rgb(r, g, b)) = material.diffuse {
@@ -481,36 +514,47 @@ impl From<RawObj> for Mesh {
                         [0.0, 0.0, 0.0]
                     };
                     for polygon_range in group.polygons {
-                        face_colors[(polygon_range.start)..(polygon_range.end)]
-                            .fill(material_color);
-                        face_materials[(polygon_range.start)..(polygon_range.end)]
-                            .fill(material_index as isize);
+                        let start = poly_tri_offsets[polygon_range.start];
+                        let end = poly_tri_offsets[polygon_range.end];
+                        if let Some(colors) = face_colors.as_mut() {
+                            colors[start..end].fill(material_color);
+                        }
+                        face_materials[start..end].fill(material_index);
                     }
                 } else {
                     log::warn!(
                         "Material {material_name:#?} was listed in OBJ material libraries, but is \
-                         not present is mesh groups."
+                         not present in mesh groups."
                     );
                 }
                 material_names.push(material_name);
             }
 
             if !raw_obj.meshes.is_empty() {
-                log::warn!(
-                    "Some materials listed in mesh groups where not listed in material libraries: \
-                     {}.",
-                    raw_obj.meshes.into_keys().collect::<Vec<_>>().join(", ")
-                );
+                let remaining: BTreeMap<_, _> = raw_obj.meshes.into_iter().collect();
+                if has_mtl {
+                    log::warn!(
+                        "Some materials listed in mesh groups were not listed in material \
+                         libraries: {}.",
+                        remaining.keys().cloned().collect::<Vec<_>>().join(", ")
+                    );
+                }
+                for (material_name, group) in remaining {
+                    let material_index = material_names.len() as isize;
+                    for polygon_range in group.polygons {
+                        let start = poly_tri_offsets[polygon_range.start];
+                        let end = poly_tri_offsets[polygon_range.end];
+                        face_materials[start..end].fill(material_index);
+                    }
+                    material_names.push(material_name);
+                }
             }
-
-            let face_colors = Some(face_colors);
-            let face_materials = Some(face_materials);
 
             return Self {
                 vertices,
                 triangles,
                 face_colors,
-                face_materials,
+                face_materials: Some(face_materials),
                 material_names,
                 ..Default::default()
             };

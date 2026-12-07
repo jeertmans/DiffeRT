@@ -1,6 +1,8 @@
 from pathlib import Path
 
-from differt_core.geometry import Scene
+import numpy as np
+
+from differt_core.geometry import Mesh, Scene
 
 _TRIANGLE_OBJ = """\
 v 0.0 0.0 0.0
@@ -91,3 +93,22 @@ class TestScene:
             "window2",
             "itu_concrete",
         ]
+
+    def test_obj_quad_material_mapping_and_deterministic_materials(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "quad.mtl").write_text(
+            "newmtl z_mat\nKd 0.0 1.0 0.0\nnewmtl a_mat\nKd 1.0 0.0 0.0\n"
+        )
+        (tmp_path / "quad.obj").write_text(
+            "mtllib quad.mtl\n"
+            "v 0 0 0 2\nv 2 0 0 2\nv 2 2 0 2\nv 0 2 0 2\n"
+            "usemtl a_mat\nf 1 2 3 4\n"
+            "usemtl z_mat\nf 1 2 3\n"
+        )
+        mesh = Mesh.load_obj(tmp_path / "quad.obj")
+        assert mesh.triangles.shape == (1, 3)
+        np.testing.assert_allclose(mesh.vertices[1], [1.0, 0.0, 0.0])
+        assert mesh.material_names == ["a_mat", "z_mat"]
+        assert mesh.face_materials is not None
+        np.testing.assert_equal(mesh.face_materials, [1])
