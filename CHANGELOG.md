@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-fixed)=
+### Fixed
+
+- Fixed soft/hard edge-fixed polarization basis ordering in {meth}`GeometricFieldSolver.diffraction_matrix<differt.em.GeometricFieldSolver.diffraction_matrix>` and restored canonical `D_1`/`D_2` signs and oblique `sin_beta_0` face incidence in {func}`diffraction_coefficients<differt.em.diffraction_coefficients>` (by <gh-user:jeertmans>, in <gh-pr:611>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 
