@@ -30,6 +30,7 @@ with one *slight* but **important** difference:
 - Fixed vertex deduplication, opposite-winding orientation, flat-angle autodiff `NaN`s, and redundant connectivity host syncs in {attr}`Mesh.wedge_angles<differt.geometry.Mesh.wedge_angles>` and wedge diffraction geometry (by <gh-user:jeertmans>, in <gh-pr:598>).
 - Fixed Warp CPU chunk slicing on high-core machines, deferred Warp initialization until first use, and added `float64` FFI casting with exact JVP differentiation for {meth}`Mesh.first_triangle_hit_by_ray<differt.geometry.Mesh.first_triangle_hit_by_ray>` (by <gh-user:jeertmans>, in <gh-pr:599>).
 - Fixed parallel-ray checks in {func}`ray_intersect_triangle<differt.geometry.ray_intersect_triangle>`, batch-invariant closest-centroid tie-breaking in {func}`first_triangle_hit_by_ray<differt.geometry.first_triangle_hit_by_ray>`, multi-dimensional viewer batches in {func}`triangles_visible_from_vertex<differt.geometry.triangles_visible_from_vertex>`, and early-exit Warp ray-hit guards (by <gh-user:jeertmans>, in <gh-pr:600>).
+- Fixed polar/interior blind spots and `reduce=True` output shape in {func}`viewing_frustum<differt.geometry.viewing_frustum>` (by <gh-user:jeertmans>, in <gh-pr:601>).
 
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)

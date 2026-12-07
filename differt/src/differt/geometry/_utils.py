@@ -834,12 +834,42 @@ def viewing_frustum(
     axis = None if reduce else -1
 
     # ------------------------------------------------------------------
-    # Radial and polar bounds: straightforward min/max over active verts.
+    # Radial and polar bounds from both vertices and relative AABB so
+    # polygon interiors (e.g., floors/ceilings directly below/above the
+    # viewer) are never missed.
     # ------------------------------------------------------------------
     r_min = jnp.min(r, axis=axis, where=active_vertices, initial=jnp.inf)
     r_max = jnp.max(r, axis=axis, where=active_vertices, initial=0)
     p_min = jnp.min(p, axis=axis, where=active_vertices, initial=jnp.pi)
     p_max = jnp.max(p, axis=axis, where=active_vertices, initial=0)
+
+    x_min = jnp.min(xyz[..., 0], axis=axis, where=active_vertices, initial=jnp.inf)
+    x_max = jnp.max(xyz[..., 0], axis=axis, where=active_vertices, initial=-jnp.inf)
+    y_min = jnp.min(xyz[..., 1], axis=axis, where=active_vertices, initial=jnp.inf)
+    y_max = jnp.max(xyz[..., 1], axis=axis, where=active_vertices, initial=-jnp.inf)
+    z_min = jnp.min(xyz[..., 2], axis=axis, where=active_vertices, initial=jnp.inf)
+    z_max = jnp.max(xyz[..., 2], axis=axis, where=active_vertices, initial=-jnp.inf)
+    has_active = x_min <= x_max
+
+    dx_min = jnp.maximum(0.0, jnp.maximum(x_min, -x_max))
+    dy_min = jnp.maximum(0.0, jnp.maximum(y_min, -y_max))
+    r_xy_min = jnp.sqrt(dx_min * dx_min + dy_min * dy_min)
+    r_xy_max = jnp.sqrt(
+        jnp.maximum(x_min * x_min, x_max * x_max)
+        + jnp.maximum(y_min * y_min, y_max * y_max)
+    )
+    p_min_aabb = jnp.where(
+        z_max > 0.0,
+        jnp.atan2(r_xy_min, z_max),
+        jnp.atan2(r_xy_max, z_max),
+    )
+    p_max_aabb = jnp.where(
+        z_min < 0.0,
+        jnp.atan2(r_xy_min, z_min),
+        jnp.atan2(r_xy_max, z_min),
+    )
+    p_min = jnp.where(has_active, jnp.minimum(p_min, p_min_aabb), p_min)
+    p_max = jnp.where(has_active, jnp.maximum(p_max, p_max_aabb), p_max)
 
     # ------------------------------------------------------------------
     # Azimuthal bounds — handling the -pi / +pi discontinuity.
@@ -877,14 +907,15 @@ def viewing_frustum(
     # ------------------------------------------------------------------
     # Full-circle fallback.
     #
-    # When the geometry truly surrounds the viewing vertex (e.g. a TX
-    # placed inside a corridor that extends in all azimuthal directions),
-    # *both* domains produce a large span (> 270°).  Neither domain can
-    # represent the coverage compactly, so we fall back to the full
-    # circle [-pi, pi] to avoid excluding valid angular regions.
+    # When the viewer lies inside the XY footprint of the scene AABB (e.g.,
+    # inside a room or corridor) OR the angular span exceeds 270°, fall back
+    # to the full azimuthal circle [-pi, pi] so no walls are blind-spotted.
     # ------------------------------------------------------------------
     min_width = jnp.minimum(a_width, a_0_width)
-    use_full_circle = min_width > 1.5 * jnp.pi  # > 270°
+    inside_xy = (
+        has_active & (x_min <= 0.0) & (x_max >= 0.0) & (y_min <= 0.0) & (y_max >= 0.0)
+    )
+    use_full_circle = inside_xy | (min_width > 1.5 * jnp.pi)  # > 270°
     a_min = jnp.where(use_full_circle, -jnp.pi, a_min)
     a_max = jnp.where(use_full_circle, jnp.pi, a_max)
 
@@ -914,6 +945,7 @@ def viewing_frustum(
         jnp.stack((p_min, p_max)),
     )
 
+    out_shape = (2, 3) if reduce else (*r.shape[:-1], 2, 3)
     return jnp.stack(
         (
             r_min,
@@ -924,7 +956,7 @@ def viewing_frustum(
             a_max,
         ),
         axis=-1,
-    ).reshape(*r.shape[:-1], 2, 3)
+    ).reshape(out_shape)
 
 
 @jax.jit
