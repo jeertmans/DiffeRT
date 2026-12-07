@@ -1,4 +1,10 @@
-"""Shared Warp infrastructure: mesh caching and multi-threaded CPU dispatch."""
+"""Shared Warp infrastructure: lazy initialization and multi-threaded CPU dispatch.
+
+Note:
+    :class:`warp.Mesh` objects are intentionally not cached by raw device
+    pointer because XLA may reuse device buffer addresses across JAX
+    transformations, causing stale BVH aliasing.
+"""
 
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -8,9 +14,17 @@ from typing import Any, no_type_check
 
 import warp as wp
 
-# TODO: still allow setting log level and initialization from environ variable?
-wp.config.log_level = wp.LOG_ERROR
-wp.init()
+_WARP_INITIALIZED = False
+
+
+def _ensure_warp_init() -> None:
+    """Lazily initialize Warp on first use rather than at module import time."""
+    global _WARP_INITIALIZED  # noqa: PLW0603
+    if not _WARP_INITIALIZED:
+        wp.config.log_level = wp.LOG_ERROR
+        wp.init()
+        _WARP_INITIALIZED = True
+
 
 # NOTE: 'wp.launch' on a "cpu" device runs single-threaded: a single call
 # only ever uses one CPU core, see https://github.com/NVIDIA/warp/issues/224.
@@ -102,6 +116,7 @@ def _warp_launch(
             the ``axis`` of every :class:`_Batched` argument) to split
             across threads. Ignored if ``dim`` is a plain ``int``.
     """
+    _ensure_warp_init()
     is_tuple = isinstance(dim, tuple)
     dims = dim if is_tuple else (dim,)
     total = dims[chunk_axis]
@@ -153,4 +168,5 @@ def _warp_launch(
             device=device,
         )
 
-    list(_get_cpu_thread_pool().map(launch_chunk, range(num_threads)))
+    num_chunks = -(-total // chunk_size)
+    list(_get_cpu_thread_pool().map(launch_chunk, range(num_chunks)))

@@ -15,7 +15,7 @@ from jaxtyping import Array, ArrayLike, Float, Int
 
 from differt.geometry._mesh import Mesh
 from differt.geometry._utils import SizedIterator, fibonacci_lattice, viewing_frustum
-from differt.geometry._warp_utils import _Batched, _warp_launch
+from differt.geometry._warp_utils import _Batched, _ensure_warp_init, _warp_launch
 
 from ._base import (
     AbstractPathLauncher,
@@ -140,6 +140,7 @@ def _sbr_trace_func(
     assume_quads: wp.bool,
     output: wp.array[wp.int32],
 ) -> None:
+    _ensure_warp_init()
     wp_mesh = wp.Mesh(points=mesh_points, indices=mesh_indices)
     output.fill_(-1)
     _warp_launch(
@@ -190,6 +191,7 @@ def _sbr_trace(
         primitive indices it bounced on, using the same ``-1`` placeholder
         convention as path candidates.
     """
+    _ensure_warp_init()
     triangles = mesh.triangles
     if mesh.mask is not None:
         triangles = jnp.where(mesh.mask[:, None], mesh.triangles, 0)
@@ -201,10 +203,10 @@ def _sbr_trace(
         output_dims=(num_rays * max_order,),
         graph_mode=wp.JaxCallableGraphMode.NONE,
     )(
-        jax.lax.stop_gradient(mesh.vertices),
-        jax.lax.stop_gradient(triangles.ravel()),
-        jax.lax.stop_gradient(flat_ray_origins),
-        jax.lax.stop_gradient(flat_ray_directions),
+        jax.lax.stop_gradient(mesh.vertices.astype(jnp.float32)),
+        jax.lax.stop_gradient(triangles.astype(jnp.int32).ravel()),
+        jax.lax.stop_gradient(flat_ray_origins.astype(jnp.float32)),
+        jax.lax.stop_gradient(flat_ray_directions.astype(jnp.float32)),
         max_order,
         mesh.assume_quads,
     )
