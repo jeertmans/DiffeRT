@@ -228,16 +228,16 @@ def _differentiable_distance(
     h = jnp.cross(ray_directions, edge2)
     a = jnp.sum(h * edge1, axis=-1)
 
-    a = jnp.where(a == 0.0, jnp.inf, a)
-    f = 1.0 / a
+    is_hit = out_faces != -1
+    valid = is_hit & (a != 0.0)
+    safe_a = jnp.where(valid, a, jnp.ones_like(a))
+    f = 1.0 / safe_a
     s = ray_origins - v0
     q = jnp.cross(s, edge1)
 
     t = f * jnp.sum(q * edge2, axis=-1)
 
-    is_hit = out_faces != -1
-
-    return jnp.where(is_hit, t, jnp.inf)
+    return jnp.where(valid, t, jnp.inf)
 
 
 @jax.custom_vjp

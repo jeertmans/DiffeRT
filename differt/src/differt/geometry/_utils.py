@@ -64,8 +64,12 @@ def normalize(
         (Array([0., 0., 0.], dtype=float32), Array(0., dtype=float32))
     """
     vectors = jnp.asarray(vectors)
-    lengths = jnp.linalg.norm(vectors, axis=-1, keepdims=True)
-    lengths_no_zero: Array = jnp.where(lengths == 0.0, jnp.ones_like(lengths), lengths)
+    sq_norm = jnp.sum(vectors * vectors, axis=-1, keepdims=True)
+    is_zero = sq_norm == 0.0
+    lengths_no_zero: Array = jnp.sqrt(
+        jnp.where(is_zero, jnp.ones_like(sq_norm), sq_norm)
+    )
+    lengths = jnp.where(is_zero, jnp.zeros_like(lengths_no_zero), lengths_no_zero)
 
     return vectors / lengths_no_zero, (
         lengths if keepdims else jnp.squeeze(lengths, axis=-1)
@@ -176,7 +180,7 @@ def path_length(
     """
     path = jnp.asarray(path)
     vectors = jnp.diff(path, axis=-2)
-    lengths = jnp.linalg.norm(vectors, axis=-1)
+    _, lengths = normalize(vectors)
 
     return jnp.sum(lengths, axis=-1)
 
@@ -947,10 +951,26 @@ def cartesian_to_spherical(
         :func:`spherical_to_cartesian`
     """
     xyz = jnp.asarray(xyz)
-    r = jnp.linalg.norm(xyz, axis=-1)
-    r: Array = jnp.where(r == 0.0, jnp.ones_like(r), r)
-    p = jnp.acos(xyz[..., -1] / r)
-    a = jnp.atan2(xyz[..., 1], xyz[..., 0])
+    _, r = normalize(xyz)
+    sq_xy = xyz[..., 0] * xyz[..., 0] + xyz[..., 1] * xyz[..., 1]
+    zero_xy = sq_xy == 0.0
+    r_xy = jnp.where(
+        zero_xy,
+        jnp.zeros_like(sq_xy),
+        jnp.sqrt(jnp.where(zero_xy, jnp.ones_like(sq_xy), sq_xy)),
+    )
+    is_origin = r == 0.0
+    # Use atan2(r_xy, z) so gradients remain finite along the +/-z poles
+    # and at the origin.
+    p = jnp.atan2(
+        r_xy,
+        jnp.where(is_origin, jnp.ones_like(r), xyz[..., 2]),
+    )
+    p = jnp.where(is_origin, jnp.asarray(0.5 * jnp.pi, dtype=p.dtype), p)
+    a = jnp.atan2(
+        xyz[..., 1],
+        jnp.where(zero_xy, jnp.ones_like(xyz[..., 0]), xyz[..., 0]),
+    )
 
     return jnp.stack((r, p, a), axis=-1)
 

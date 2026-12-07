@@ -568,10 +568,21 @@ class TracedPaths(eqx.Module):
             The sum of the results, with contributions from
             invalid paths that are set to zero.
         """
+        finite_paths = jnp.all(jnp.isfinite(self.vertices), axis=(-2, -1))
+        # Non-degenerate dummy vertices for masked/non-finite slots so both
+        # vertex norms and consecutive segment lengths stay strictly positive
+        # during reverse-mode differentiation.
+        path_len = self.vertices.shape[-2]
+        dummy = jnp.arange(1, path_len + 1, dtype=self.vertices.dtype)[:, None]
         if self.mask.dtype != jnp.bool_:
-            return jnp.sum(fun(self.vertices) * self.mask, axis=axis)
+            active = (self.mask != 0.0) & finite_paths
+            safe_vertices = jnp.where(active[..., None, None], self.vertices, dummy)
+            safe_mask = jnp.where(finite_paths, self.mask, 0.0)
+            return jnp.sum(fun(safe_vertices) * safe_mask, axis=axis)
 
-        return jnp.sum(fun(self.vertices), axis=axis, where=self.mask)
+        active = self.mask & finite_paths
+        safe_vertices = jnp.where(active[..., None, None], self.vertices, dummy)
+        return jnp.sum(fun(safe_vertices), axis=axis, where=active)
 
     def to_fields(
         self,
