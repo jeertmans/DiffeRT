@@ -28,7 +28,7 @@ from differt.plotting import PlotOutput, draw_markers, reuse
 from ._mesh import Mesh
 from ._paths import LaunchedPaths, TracedPaths
 from ._utils import SizedIterator, fibonacci_lattice, viewing_frustum
-from ._warp_utils import _Batched, _warp_launch
+from ._warp_utils import _Batched, _ensure_warp_init, _warp_launch
 from .solvers import (
     AbstractPathLauncher,
     AbstractPathTracer,
@@ -192,6 +192,7 @@ def _compute_tx_mlm_func(
     max_y: float,
     output: wp.array(dtype=wp.uint32, ndim=3),
 ) -> None:
+    _ensure_warp_init()
     wp_mesh = wp.Mesh(points=mesh_points, indices=mesh_indices)
 
     output.zero_()
@@ -281,15 +282,17 @@ def _compute_tx_mlm(
 
     num_tx = ray_origins.shape[0]
 
+    _ensure_warp_init()
+
     return wp.jax_callable(
         _compute_tx_mlm_func,
         output_dims=(num_tx, dim_x, dim_y),
         graph_mode=wp.JaxCallableGraphMode.NONE,
     )(
-        points,
-        indices.ravel(),
-        ray_origins,
-        ray_directions,
+        points.astype(jnp.float32),
+        indices.astype(jnp.int32).ravel(),
+        ray_origins.astype(jnp.float32),
+        ray_directions.astype(jnp.float32),
         dim_x,
         dim_y,
         num_rays,

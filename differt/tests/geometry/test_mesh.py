@@ -2123,3 +2123,21 @@ class TestMeshDiffraction:
 
         grad = jax.grad(loss)(vertices)
         assert jnp.all(jnp.isfinite(grad))
+
+    def test_warp_x64_jvp(self) -> None:
+        with jax.enable_x64():
+            m64 = Mesh.plane(
+                jnp.array([0.0, 0.0, 0.0], dtype=jnp.float64),
+                normal=jnp.array([0.0, 0.0, 1.0], dtype=jnp.float64),
+                side_length=2.0,
+            )
+            rd = jnp.array([0.0, 0.0, -1.0], dtype=jnp.float64)
+
+            def hit_t(z: Float[Array, ""]) -> Float[Array, ""]:
+                _, t = m64.first_triangle_hit_by_ray(jnp.array([0.0, 0.0, z]), rd)
+                return t
+
+            val, grad = jax.value_and_grad(hit_t)(jnp.asarray(2.0, dtype=jnp.float64))
+            assert val.dtype == jnp.float64
+            chex.assert_trees_all_close(val, jnp.asarray(2.0, dtype=jnp.float64))
+            chex.assert_trees_all_close(grad, jnp.asarray(1.0, dtype=jnp.float64))

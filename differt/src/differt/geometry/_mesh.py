@@ -34,6 +34,7 @@ from ._utils import (
 )
 from ._warp_utils import (
     _Batched,
+    _ensure_warp_init,
     _Offset,
     _warp_launch,
 )
@@ -155,6 +156,7 @@ def _ray_intersect_any_triangle_anyhit_func(
     max_t: wp.array[wp.float32],
     output: wp.array[wp.bool],
 ) -> None:
+    _ensure_warp_init()
     wp_mesh = wp.Mesh(points=mesh_points, indices=mesh_indices)
     _warp_launch(
         _ray_intersect_any_triangle_kernel,
@@ -197,6 +199,7 @@ def _first_triangle_hit_by_ray_func(
     output_face: wp.array[wp.int32],
     output_dist: wp.array[wp.float32],
 ) -> None:
+    _ensure_warp_init()
     wp_mesh = wp.Mesh(points=mesh_points, indices=mesh_indices)
     epsilon = 1e-5
     _warp_launch(
@@ -214,9 +217,17 @@ def _differentiable_distance(
     ray_directions: Float[Array, "num_rays 3"],
     out_faces: Int[Array, " num_rays"],
     triangles: Int[Array, "num_triangles 3"],
+    *,
+    miss_value: float = jnp.inf,
 ) -> Float[Array, " num_rays"]:
-    triangle_vertices = vertices[triangles]
-    hit_triangle_vertices = triangle_vertices[out_faces]
+    """Compute differentiable Möller-Trumbore ray distances for known hit faces.
+
+    Returns:
+        Ray hit distances (or ``miss_value`` on misses).
+    """
+    is_hit = out_faces >= 0
+    safe_faces = jnp.where(is_hit, out_faces, 0)
+    hit_triangle_vertices = vertices[triangles[safe_faces]]
 
     v0 = hit_triangle_vertices[:, 0, :]
     v1 = hit_triangle_vertices[:, 1, :]
@@ -228,102 +239,52 @@ def _differentiable_distance(
     h = jnp.cross(ray_directions, edge2)
     a = jnp.sum(h * edge1, axis=-1)
 
-    a = jnp.where(a == 0.0, jnp.inf, a)
-    f = 1.0 / a
+    valid = is_hit & (a != 0.0)
+    safe_a = jnp.where(valid, a, jnp.ones_like(a))
+    f = 1.0 / safe_a
     s = ray_origins - v0
     q = jnp.cross(s, edge1)
 
     t = f * jnp.sum(q * edge2, axis=-1)
 
-    is_hit = out_faces != -1
-
-    return jnp.where(is_hit, t, jnp.inf)
+    return jnp.where(valid, t, jnp.asarray(miss_value, dtype=t.dtype))
 
 
-@jax.custom_vjp
+@jax.custom_jvp
 def _first_triangle_hit_by_ray_helper(
     vertices: Float[Array, "num_vertices 3"],
     triangles: Int[Array, "num_triangles 3"],
     flat_ray_origins: Float[Array, "num_rays 3"],
     flat_ray_directions: Float[Array, "num_rays 3"],
 ) -> tuple[Int[Array, " num_rays"], Float[Array, " num_rays"]]:
+    """Run Warp closest-hit ray query with x64 casting and differentiable distances.
+
+    Returns:
+        A tuple ``(hit_faces, hit_distances)``.
+    """
+    _ensure_warp_init()
+    out_dtype = jnp.result_type(vertices, flat_ray_origins, flat_ray_directions)
     out_faces, out_t = wp.jax_callable(
         _first_triangle_hit_by_ray_func,
         num_outputs=2,
         output_dims=(flat_ray_origins.shape[0],),
         graph_mode=wp.JaxCallableGraphMode.NONE,
     )(
-        vertices,
-        triangles.ravel(),
-        flat_ray_origins,
-        flat_ray_directions,
+        vertices.astype(jnp.float32),
+        triangles.astype(jnp.int32).ravel(),
+        flat_ray_origins.astype(jnp.float32),
+        flat_ray_directions.astype(jnp.float32),
     )
+    if out_dtype != jnp.float32:
+        out_t = _differentiable_distance(
+            vertices.astype(out_dtype),
+            flat_ray_origins.astype(out_dtype),
+            flat_ray_directions.astype(out_dtype),
+            out_faces,
+            triangles,
+            miss_value=jnp.inf,
+        )
     return out_faces, out_t
-
-
-def _first_triangle_hit_by_ray_helper_fwd(
-    vertices: Float[Array, "num_vertices 3"],
-    triangles: Int[Array, "num_triangles 3"],
-    flat_ray_origins: Float[Array, "num_rays 3"],
-    flat_ray_directions: Float[Array, "num_rays 3"],
-) -> tuple[
-    tuple[Int[Array, " num_rays"], Float[Array, " num_rays"]],
-    tuple[
-        Float[Array, "num_vertices 3"],
-        Int[Array, "num_triangles 3"],
-        Float[Array, "num_rays 3"],
-        Float[Array, "num_rays 3"],
-        Int[Array, " num_rays"],
-    ],
-]:
-    out_faces, out_t = _first_triangle_hit_by_ray_helper(
-        vertices, triangles, flat_ray_origins, flat_ray_directions
-    )
-    return (out_faces, out_t), (
-        vertices,
-        triangles,
-        flat_ray_origins,
-        flat_ray_directions,
-        out_faces,
-    )
-
-
-def _first_triangle_hit_by_ray_helper_bwd(
-    res: tuple[
-        Float[Array, "num_vertices 3"],
-        Int[Array, "num_triangles 3"],
-        Float[Array, "num_rays 3"],
-        Float[Array, "num_rays 3"],
-        Int[Array, " num_rays"],
-    ],
-    g: tuple[Any, Float[Array, " num_rays"]],
-) -> tuple[
-    Float[Array, "num_vertices 3"] | None,
-    None,
-    Float[Array, "num_rays 3"] | None,
-    Float[Array, "num_rays 3"] | None,
-]:
-    vertices, triangles, flat_ray_origins, flat_ray_directions, out_faces = res
-    _, grad_t = g
-
-    def diff_fun(
-        v: Float[Array, "num_vertices 3"],
-        ro: Float[Array, "num_rays 3"],
-        rd: Float[Array, "num_rays 3"],
-    ) -> Float[Array, " num_rays"]:
-        return _differentiable_distance(v, ro, rd, out_faces, triangles)
-
-    _, vjp_fn = jax.vjp(diff_fun, vertices, flat_ray_origins, flat_ray_directions)
-
-    grad_vertices, grad_ray_origins, grad_ray_directions = vjp_fn(grad_t)
-
-    return grad_vertices, None, grad_ray_origins, grad_ray_directions
-
-
-_first_triangle_hit_by_ray_helper.defvjp(
-    _first_triangle_hit_by_ray_helper_fwd,
-    _first_triangle_hit_by_ray_helper_bwd,
-)
 
 
 @no_type_check
@@ -339,13 +300,11 @@ def _triangles_visible_from_vertex_kernel(
     output_visible: wp.array[wp.bool],
 ) -> None:  # pragma: no cover
     tid = wp.tid()
-    # 'ray_origins'/'ray_directions' are indexed by the chunk-local 'tid'
-    # (they are sliced per-chunk by the caller, see '_warp_launch'),
-    # but the batch index depends on the *global* ray index, so it must
-    # account for 'tid_offset' (0 unless the launch was split into chunks).
+    # 'ray_directions' is indexed by the chunk-local 'tid', while 'ray_origins'
+    # holds one origin per batch item and is indexed by the global 'batch_idx'.
     batch_idx = (tid_offset + tid) // num_rays
 
-    origin = ray_origins[tid] + ray_directions[tid] * epsilon
+    origin = ray_origins[batch_idx] + ray_directions[tid] * epsilon
     res = wp.mesh_query_ray(mesh_id, origin, ray_directions[tid], wp.inf)
 
     if res.result:
@@ -363,21 +322,21 @@ def _triangles_visible_from_vertex_func(
     num_triangles: int,
     output_visible: wp.array[wp.bool],
 ) -> None:
+    _ensure_warp_init()
     wp_mesh = wp.Mesh(mesh_points, mesh_indices)
 
     epsilon = 1e-5
     output_visible.zero_()
 
-    # NOTE: 'output_visible' is intentionally *not* wrapped in '_Batched':
-    # its size doesn't match 'dim' (it is indexed by 'batch_idx * num_triangles
-    # + res.face', not by 'tid'), and concurrent writes of 'True' to the same
-    # address are benign, so every chunk safely shares the same, whole array.
+    # NOTE: 'ray_origins' (shape [total_batches]) and 'output_visible' are
+    # intentionally *not* wrapped in '_Batched': 'ray_origins' is indexed by
+    # 'batch_idx', and concurrent writes of 'True' to 'output_visible' are safe.
     _warp_launch(
         _triangles_visible_from_vertex_kernel,
-        dim=ray_origins.shape[0],
+        dim=ray_directions.shape[0],
         inputs=[
             wp_mesh.id,
-            _Batched(ray_origins),
+            ray_origins,
             _Batched(ray_directions),
             epsilon,
             _Offset(),
@@ -385,7 +344,7 @@ def _triangles_visible_from_vertex_func(
             num_triangles,
         ],
         outputs=[output_visible],
-        device=ray_origins.device,
+        device=ray_directions.device,
     )
 
 
@@ -2976,37 +2935,46 @@ class Mesh(eqx.Module):
             )
             return jax.lax.stop_gradient(jnp.full(batch, fill_value=False))
 
+        _ensure_warp_init()
         ray_origins, ray_directions = jnp.broadcast_arrays(ray_origins, ray_directions)
 
+        dtype = jnp.result_type(ray_origins, ray_directions, self.vertices)
         if hit_tol is None:
-            dtype = jnp.result_type(ray_origins, ray_directions, self.vertices)
             hit_tol = 100.0 * jnp.finfo(dtype).eps
 
         ray_directions, max_t = normalize(ray_directions)
-        # NOTE: here, we slightly offset the ray origin so it is not exactly on a face
-        # since that can create self-intersections
-        offset = hit_tol * max_t
-        ray_origins += ray_directions * offset[..., None]
-        max_t *= 1 - 2 * hit_tol
+        # Offset ray origins so they do not self-intersect the start face,
+        # scaling with coordinate magnitude so float32 ULP rounding never
+        # collapses the offset back onto the start face at large coordinates.
+        f32_eps = jnp.finfo(jnp.float32).eps
+        origin_scale = jnp.max(jnp.abs(ray_origins), axis=-1)
+        min_ulp_offset = 16.0 * f32_eps * jnp.maximum(1.0, origin_scale)
+        offset = jnp.minimum(
+            jnp.maximum(hit_tol * max_t, min_ulp_offset),
+            0.25 * max_t,
+        )
+        ray_origins = ray_origins + ray_directions * offset[..., None]
+        max_t = jnp.maximum(0.0, max_t - 2.0 * offset)
 
         flat_ray_origins = ray_origins.reshape(-1, 3)
         flat_ray_directions = ray_directions.reshape(-1, 3)
         flat_max_t = max_t.reshape(-1)
 
         triangles = self.triangles
-        if self.mask is not None:
-            triangles = jnp.where(self.mask[:, None], self.triangles, 0)
+        effective_mask = self.mask
+        if effective_mask is not None:
+            triangles = jnp.where(effective_mask[:, None], self.triangles, 0)
 
         output = wp.jax_callable(
             _ray_intersect_any_triangle_anyhit_func,
             output_dims=(flat_ray_origins.shape[0],),
             graph_mode=wp.JaxCallableGraphMode.NONE,
         )(
-            jax.lax.stop_gradient(self.vertices),
-            jax.lax.stop_gradient(triangles.ravel()),
-            jax.lax.stop_gradient(flat_ray_origins),
-            jax.lax.stop_gradient(flat_ray_directions),
-            jax.lax.stop_gradient(flat_max_t),
+            jax.lax.stop_gradient(self.vertices.astype(jnp.float32)),
+            jax.lax.stop_gradient(triangles.astype(jnp.int32).ravel()),
+            jax.lax.stop_gradient(flat_ray_origins.astype(jnp.float32)),
+            jax.lax.stop_gradient(flat_ray_directions.astype(jnp.float32)),
+            jax.lax.stop_gradient(flat_max_t.astype(jnp.float32)),
         )[0]
         batch = ray_origins.shape[:-1]
         return output.reshape(batch)
@@ -3048,9 +3016,10 @@ class Mesh(eqx.Module):
             batch = jnp.broadcast_shapes(
                 ray_origins.shape[:-1], ray_directions.shape[:-1]
             )
+            out_dtype = jnp.result_type(self.vertices, ray_origins, ray_directions)
             return (
-                jax.lax.stop_gradient(jnp.full(batch, -1, dtype=int)),
-                jnp.full(batch, jnp.inf, dtype=float),
+                jax.lax.stop_gradient(jnp.full(batch, -1, dtype=jnp.int32)),
+                jnp.full(batch, jnp.inf, dtype=out_dtype),
             )
 
         ray_origins, ray_directions = jnp.broadcast_arrays(ray_origins, ray_directions)
@@ -3059,8 +3028,9 @@ class Mesh(eqx.Module):
         flat_ray_directions = ray_directions.reshape(-1, 3)
 
         triangles = self.triangles
-        if self.mask is not None:
-            triangles = jnp.where(self.mask[:, None], self.triangles, 0)
+        effective_mask = self.mask
+        if effective_mask is not None:
+            triangles = jnp.where(effective_mask[:, None], self.triangles, 0)
 
         out_faces, out_t = _first_triangle_hit_by_ray_helper(
             self.vertices,
@@ -3106,6 +3076,7 @@ class Mesh(eqx.Module):
                 jnp.zeros((*vertex.shape[:-1], self.num_triangles), dtype=bool)
             )
 
+        _ensure_warp_init()
         triangle_vertices = self.triangle_vertices
         triangle_centers = triangle_vertices.mean(axis=-2, keepdims=True)
         world_vertices = jnp.concat(
@@ -3135,28 +3106,24 @@ class Mesh(eqx.Module):
             signature="(2,3)->(n,3)",
         )(num_rays, frustum)
 
-        ray_origins, ray_directions = jnp.broadcast_arrays(
-            ray_origins[..., None, :], ray_directions
-        )
-
         flat_ray_origins = ray_origins.reshape(-1, 3)
         flat_ray_directions = ray_directions.reshape(-1, 3)
 
-        total_batches = flat_ray_origins.shape[0] // num_rays
+        total_batches = flat_ray_origins.shape[0]
         num_triangles = self.num_triangles
 
         triangles = self.triangles
-        if self.mask is not None:
-            triangles = jnp.where(self.mask[:, None], self.triangles, 0)
+        if active_triangles is not None:
+            triangles = jnp.where(active_triangles[:, None], self.triangles, 0)
         out_visible = wp.jax_callable(
             _triangles_visible_from_vertex_func,
             output_dims=(total_batches * num_triangles,),
             graph_mode=wp.JaxCallableGraphMode.NONE,
         )(
-            jax.lax.stop_gradient(self.vertices),
-            jax.lax.stop_gradient(triangles.ravel()),
-            jax.lax.stop_gradient(flat_ray_origins),
-            jax.lax.stop_gradient(flat_ray_directions),
+            jax.lax.stop_gradient(self.vertices.astype(jnp.float32)),
+            jax.lax.stop_gradient(triangles.astype(jnp.int32).ravel()),
+            jax.lax.stop_gradient(flat_ray_origins.astype(jnp.float32)),
+            jax.lax.stop_gradient(flat_ray_directions.astype(jnp.float32)),
             num_rays,
             num_triangles,
         )[0].reshape((total_batches, num_triangles))
@@ -3407,3 +3374,48 @@ def _mesh_wedge_geometry_and_angles(
     n0, nn, e_hat, primn = _mesh_wedge_geometry(dedup_mesh, adj_t, normals)
     wedge_angles = _mesh_wedge_angles(mask, n0, nn)
     return n0, nn, e_hat, primn, wedge_angles
+
+
+@_first_triangle_hit_by_ray_helper.defjvp
+def _first_triangle_hit_by_ray_helper_jvp(
+    primals: tuple[
+        Float[Array, "num_vertices 3"],
+        Int[Array, "num_triangles 3"],
+        Float[Array, "num_rays 3"],
+        Float[Array, "num_rays 3"],
+    ],
+    tangents: tuple[
+        Float[Array, "num_vertices 3"],
+        Any,
+        Float[Array, "num_rays 3"],
+        Float[Array, "num_rays 3"],
+    ],
+) -> tuple[
+    tuple[Int[Array, " num_rays"], Float[Array, " num_rays"]],
+    tuple[Any, Float[Array, " num_rays"]],
+]:
+    """Propagate JVP tangents through hit triangle intersections without NaN on misses.
+
+    Returns:
+        Primal and tangent tuples for ``(hit_faces, hit_distances)``.
+    """
+    vertices, triangles, flat_ray_origins, flat_ray_directions = primals
+    v_dot, _, ro_dot, rd_dot = tangents
+    out_faces, out_t = _first_triangle_hit_by_ray_helper(
+        vertices, triangles, flat_ray_origins, flat_ray_directions
+    )
+
+    def diff_fun(
+        v: Float[Array, "num_vertices 3"],
+        ro: Float[Array, "num_rays 3"],
+        rd: Float[Array, "num_rays 3"],
+    ) -> Float[Array, " num_rays"]:
+        return _differentiable_distance(v, ro, rd, out_faces, triangles, miss_value=0.0)
+
+    _, t_dot = jax.jvp(
+        diff_fun,
+        (vertices, flat_ray_origins, flat_ray_directions),
+        (v_dot, ro_dot, rd_dot),
+    )
+    faces_dot = jnp.zeros_like(out_faces, dtype=jax.dtypes.float0)
+    return (out_faces, out_t), (faces_dot, t_dot)

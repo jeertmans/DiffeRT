@@ -28,6 +28,7 @@ with one *slight* but **important** difference:
 ### Fixed
 
 - Fixed vertex deduplication, opposite-winding orientation, flat-angle autodiff `NaN`s, and redundant connectivity host syncs in {attr}`Mesh.wedge_angles<differt.geometry.Mesh.wedge_angles>` and wedge diffraction geometry (by <gh-user:jeertmans>, in <gh-pr:598>).
+- Fixed Warp CPU chunk slicing on high-core machines, deferred Warp initialization until first use, and added `float64` FFI casting with exact JVP differentiation for {meth}`Mesh.first_triangle_hit_by_ray<differt.geometry.Mesh.first_triangle_hit_by_ray>` (by <gh-user:jeertmans>, in <gh-pr:599>).
 
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
