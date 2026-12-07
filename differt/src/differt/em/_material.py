@@ -744,7 +744,11 @@ def _populate_materials(
             continue
 
         is_non_uniform = mat.name in non_uniform_names
-        key = mat.id if is_non_uniform else mat.name
+        key = (
+            f"{mat.id}#thickness={mat.thickness}"
+            if is_non_uniform and mat.id == mat.name
+            else (mat.id if is_non_uniform else mat.name)
+        )
         existing = materials.get(key)
 
         if (

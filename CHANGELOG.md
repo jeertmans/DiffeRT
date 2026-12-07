@@ -29,6 +29,7 @@ with one *slight* but **important** difference:
 
 - Fixed OBJ homogeneous vertex scaling, polygon-to-triangle material offset alignment, deterministic `.mtl` ordering, and `Mesh::append` invariants in `differt_core.geometry.Mesh` (by <gh-user:jeertmans>, in <gh-pr:593>).
 - Fixed PLY stream desynchronization on unexpected elements, added signed/unsigned integer index list support, and added negative/out-of-bounds vertex index checks in `differt_core.geometry.Mesh.load_ply` (by <gh-user:jeertmans>, in <gh-pr:594>).
+- Fixed Sionna XML deserialization in `differt_core.geometry.SionnaScene` and `Scene.load_xml` to support interleaved XML elements, `<transform name="to_world">`, comma/grayscale `<rgb>` values, and colliding material thickness overrides (by <gh-user:jeertmans>, in <gh-pr:595>).
 
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
