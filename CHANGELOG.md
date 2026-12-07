@@ -29,6 +29,7 @@ with one *slight* but **important** difference:
 
 - Fixed an infinite DFS loop in `differt_core.geometry.DiGraph` path iterators when `depth < 2` (by <gh-user:jeertmans>, in <gh-pr:587>).
 - Fixed Python input validation, atomic `disconnect_nodes`, and `CompleteGraph(1)` count underflow in `differt_core.geometry.CompleteGraph` and `differt_core.geometry.DiGraph` (by <gh-user:jeertmans>, in <gh-pr:588>).
+- Fixed `DiGraph.disconnect_nodes(..., fast_mode=True)` and `DiGraph.filter_by_mask(..., fast_mode=True)` so paths ending at disconnected target nodes are excluded (by <gh-user:jeertmans>, in <gh-pr:589>).
 
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
