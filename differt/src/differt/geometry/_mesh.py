@@ -121,11 +121,12 @@ def triangle_contains_vertex_assuming_inside_same_plane(
     d20 = jnp.sum(n2 * n0, axis=-1)
 
     # [*batch]
+    area_sq = jnp.sum(jnp.cross(v0, -v2) ** 2, axis=-1)
     all_pos = (d01 >= 0.0) & (d12 >= 0.0) & (d20 >= 0.0)
-    all_neg = (d01 <= 0.0) & (d12 <= 0.0) & (d20 <= 0.0)
 
-    # The vertices are contained if all signs are the same
-    return all_pos | all_neg
+    # All pairwise dots are non-negative for both CCW and CW interior points;
+    # requiring positive area excludes degenerate zero-area triangles.
+    return (area_sq > 0.0) & all_pos
 
 
 @no_type_check
