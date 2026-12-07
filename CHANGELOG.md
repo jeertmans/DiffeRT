@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-fixed)=
+### Fixed
+
+- Fixed {func}`consecutive_vertices_are_on_same_side_of_mirror<differt.geometry.consecutive_vertices_are_on_same_side_of_mirror>` to use a continuous signed margin instead of `jnp.sign` when `smoothing_factor` is set, restoring non-zero smooth gradients (by <gh-user:jeertmans>, in <gh-pr:585>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 
