@@ -197,6 +197,10 @@ class ExhaustivePathTracer(AbstractPathTracer):
 
         Returns:
             An iterator over path candidates chunks.
+
+        Raises:
+            ValueError: If ``chunk_size`` is not strictly positive.
+            NotImplementedError: If ``order`` is a sequence of orders.
         """
         from differt.em import InteractionType  # ruff: ignore[import-outside-top-level]
 
@@ -204,7 +208,12 @@ class ExhaustivePathTracer(AbstractPathTracer):
             allowed_interactions = frozenset({InteractionType.REFLECTION})
 
         # Use instance chunk_size if not explicitly provided
-        effective_chunk_size = chunk_size or self.chunk_size
+        effective_chunk_size = self.chunk_size if chunk_size is None else chunk_size
+        if effective_chunk_size is not None and effective_chunk_size <= 0:
+            msg = (
+                f"'chunk_size' must be a positive integer, got {effective_chunk_size}."
+            )
+            raise ValueError(msg)
         fallback = self._single_chunk_fallback(
             scene,
             order,
@@ -226,6 +235,9 @@ class ExhaustivePathTracer(AbstractPathTracer):
             raise NotImplementedError(msg)
 
         (order,) = _normalize_order(order)
+        if effective_chunk_size is None:
+            msg = "'chunk_size' must be specified for chunked iteration."
+            raise ValueError(msg)
 
         graph, from_, to, sites = self._build_graph(scene, allowed_interactions)
 
@@ -237,6 +249,79 @@ class ExhaustivePathTracer(AbstractPathTracer):
             chunk_size=effective_chunk_size,
         )
 
+        filter_diffractions = (
+            self.max_diffractions is not None
+            and self.max_diffractions > 0
+            and InteractionType.DIFFRACTION in allowed_interactions
+        )
+        sites_kind_np = np.asarray(sites.kind) if filter_diffractions else None
+
+        def _convert_chunk(
+            chunk_arr: np.ndarray,
+        ) -> tuple[
+            Int[Array, "chunk_size order"],
+            Int[Array, "chunk_size order"],
+        ]:
+            if pad_chunks and len(chunk_arr) < effective_chunk_size:
+                pad_width = ((0, effective_chunk_size - len(chunk_arr)), (0, 0))
+                padded_chunk = np.pad(
+                    chunk_arr, pad_width, mode="constant", constant_values=-1
+                )
+            else:
+                padded_chunk = chunk_arr
+
+            site_candidates_chunk = jnp.asarray(padded_chunk, dtype=int)
+            chunk_active = site_candidates_chunk >= 0
+            safe_site_candidates_chunk = jnp.where(
+                chunk_active, site_candidates_chunk, 0
+            )
+            candidates_chunk = jnp.where(
+                chunk_active, sites.primitive[safe_site_candidates_chunk], -1
+            )
+            interaction_types_chunk = jnp.where(
+                chunk_active,
+                sites.kind[safe_site_candidates_chunk],
+                InteractionType.NONE,
+            )
+            return candidates_chunk, interaction_types_chunk
+
+        if (
+            filter_diffractions
+            and self.max_diffractions is not None
+            and sites_kind_np is not None
+        ):
+            max_diff = self.max_diffractions
+
+            def gen_filtered() -> Iterator[
+                tuple[
+                    Int[Array, "chunk_size order"],
+                    Int[Array, "chunk_size order"],
+                ]
+            ]:
+                buf: list[np.ndarray] = []
+                buf_len = 0
+                for chunk_arr in site_candidates_iter:
+                    if len(chunk_arr) > 0:
+                        kinds = sites_kind_np[chunk_arr]
+                        keep = (
+                            np.sum(kinds == int(InteractionType.DIFFRACTION), axis=-1)
+                            <= max_diff
+                        )
+                        kept = chunk_arr[keep]
+                        if len(kept) > 0:
+                            buf.append(kept)
+                            buf_len += len(kept)
+                    while buf_len >= effective_chunk_size:
+                        merged = np.concatenate(buf, axis=0)
+                        yield _convert_chunk(merged[:effective_chunk_size])
+                        rem = merged[effective_chunk_size:]
+                        buf = [rem] if len(rem) > 0 else []
+                        buf_len = len(rem)
+                if buf_len > 0:
+                    yield _convert_chunk(np.concatenate(buf, axis=0))
+
+            return gen_filtered()
+
         def gen() -> Iterator[
             tuple[
                 Int[Array, "chunk_size order"],
@@ -244,31 +329,7 @@ class ExhaustivePathTracer(AbstractPathTracer):
             ]
         ]:
             for chunk_arr in site_candidates_iter:
-                if pad_chunks and len(chunk_arr) < effective_chunk_size:
-                    pad_width = ((0, effective_chunk_size - len(chunk_arr)), (0, 0))
-                    padded_chunk = np.pad(
-                        chunk_arr, pad_width, mode="constant", constant_values=-1
-                    )
-                else:
-                    padded_chunk = chunk_arr
-
-                site_candidates_chunk = jnp.asarray(padded_chunk, dtype=int)
-                # '-1' (padding) must stay '-1' after the site->primitive/kind
-                # lookup -- a raw negative index would otherwise silently
-                # wrap around to the *last* site instead.
-                chunk_active = site_candidates_chunk >= 0
-                safe_site_candidates_chunk = jnp.where(
-                    chunk_active, site_candidates_chunk, 0
-                )
-                candidates_chunk = jnp.where(
-                    chunk_active, sites.primitive[safe_site_candidates_chunk], -1
-                )
-                interaction_types_chunk = jnp.where(
-                    chunk_active,
-                    sites.kind[safe_site_candidates_chunk],
-                    InteractionType.NONE,
-                )
-                yield candidates_chunk, interaction_types_chunk
+                yield _convert_chunk(chunk_arr)
 
         if hasattr(site_candidates_iter, "__len__"):
             return SizedIterator(gen(), size=site_candidates_iter.__len__)
