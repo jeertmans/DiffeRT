@@ -130,6 +130,30 @@ pub mod complete {
         pub(crate) num_nodes: usize,
     }
 
+    impl CompleteGraph {
+        #[inline]
+        pub fn all_paths_array_chunks(
+            &self,
+            from_: NodeId,
+            to: NodeId,
+            depth: usize,
+            include_from_and_to: bool,
+            chunk_size: usize,
+        ) -> AllPathsFromCompleteGraphChunksIter {
+            assert!(chunk_size > 0, "'chunk_size' must be strictly positive");
+            AllPathsFromCompleteGraphChunksIter {
+                iter: AllPathsFromCompleteGraphIter::new(
+                    self.clone(),
+                    from_,
+                    to,
+                    depth,
+                    include_from_and_to,
+                )
+                .into_array_chunks_iter(chunk_size),
+            }
+        }
+    }
+
     #[cfg(not(tarpaulin_include))]
     #[pymethods]
     impl CompleteGraph {
@@ -247,30 +271,26 @@ pub mod complete {
         /// Returns:
         ///     AllPathsFromCompleteGraphChunksIter:
         ///         An iterator over all paths, as array chunks.
+        #[pyo3(name = "all_paths_array_chunks")]
         #[pyo3(signature = (from_, to, depth, *, include_from_and_to = true, chunk_size = 1000))]
         #[pyo3(
             text_signature = "(self, from_, to, depth, *, include_from_and_to = True, chunk_size \
                               = 1000)"
         )]
-        pub fn all_paths_array_chunks(
+        fn py_all_paths_array_chunks(
             &self,
             from_: NodeId,
             to: NodeId,
             depth: usize,
             include_from_and_to: bool,
             chunk_size: usize,
-        ) -> AllPathsFromCompleteGraphChunksIter {
-            assert!(chunk_size > 0, "'chunk_size' must be strictly positive");
-            AllPathsFromCompleteGraphChunksIter {
-                iter: AllPathsFromCompleteGraphIter::new(
-                    self.clone(),
-                    from_,
-                    to,
-                    depth,
-                    include_from_and_to,
-                )
-                .into_array_chunks_iter(chunk_size),
+        ) -> PyResult<AllPathsFromCompleteGraphChunksIter> {
+            if chunk_size == 0 {
+                return Err(PyValueError::new_err(
+                    "'chunk_size' must be strictly positive",
+                ));
             }
+            Ok(self.all_paths_array_chunks(from_, to, depth, include_from_and_to, chunk_size))
         }
     }
 
@@ -314,56 +334,64 @@ pub mod complete {
                 Equal if from == to => 0,
                 Equal => 1,
                 Greater => {
-                    let num_intermediate_nodes = (depth - 2) as u32;
                     let num_nodes = graph.num_nodes;
+                    let exact: Option<usize> = match num_nodes {
+                        0 => Some(0),
+                        1 => Some(usize::from(depth == 3 && from != 0 && to != 0)),
+                        _ => {
+                            let from_in_graph = from < num_nodes;
+                            let to_in_graph = to < num_nodes;
+                            let n = num_nodes as u128;
+                            let nm1 = (num_nodes - 1) as u128;
+                            let k = u32::try_from(depth - 2).ok();
 
-                    let from_in_graph = from < num_nodes;
-                    let to_in_graph = to < num_nodes;
-
-                    (match (from_in_graph, to_in_graph) {
-                        (true, true) => {
-                            //This solution was obtained thanks to user @ronno, see:
-                            // https://math.stackexchange.com/a/4874894/1297520.
-                            let depth_minus_1 = depth.saturating_sub(1) as u32;
-                            let depth_minus_2 = depth.saturating_sub(2) as u32;
-                            let num_nodes_minus_1 = num_nodes.saturating_sub(1);
-                            if from != to {
-                                num_nodes_minus_1
-                                    .checked_pow(depth_minus_1)
-                                    .and_then(|num| {
-                                        num.checked_add_signed(if depth_minus_1 % 2 == 0 {
-                                            -1
-                                        } else {
-                                            1
+                            match (from_in_graph, to_in_graph) {
+                                (true, true) => {
+                                    // This solution was obtained thanks to user @ronno, see:
+                                    // https://math.stackexchange.com/a/4874894/1297520.
+                                    if from != to {
+                                        let k1 = u32::try_from(depth - 1).ok();
+                                        k1.and_then(|exp| {
+                                            nm1.checked_pow(exp).and_then(|p| {
+                                                if exp % 2 == 0 {
+                                                    p.checked_sub(1)
+                                                } else {
+                                                    p.checked_add(1)
+                                                }
+                                            })
                                         })
-                                    })
-                                    .map(|num| num / num_nodes)
-                            } else {
-                                num_nodes_minus_1
-                                    .checked_pow(depth_minus_2)
-                                    .and_then(|num| {
-                                        num.checked_add_signed(if depth_minus_2 % 2 == 0 {
-                                            -1
-                                        } else {
-                                            1
+                                        .map(|num| num / n)
+                                        .and_then(|v| usize::try_from(v).ok())
+                                    } else {
+                                        k.and_then(|exp| {
+                                            nm1.checked_pow(exp).and_then(|p| {
+                                                if exp % 2 == 0 {
+                                                    p.checked_sub(1)
+                                                } else {
+                                                    p.checked_add(1)
+                                                }
+                                            })
                                         })
-                                    })
-                                    .map(|num| (num / num_nodes) * num_nodes_minus_1)
+                                        .and_then(|num| (num / n).checked_mul(nm1))
+                                        .and_then(|v| usize::try_from(v).ok())
+                                    }
+                                },
+                                (false, false) => {
+                                    // (num_nodes) * (num_nodes - 1)^(num_intermediate_nodes - 1)
+                                    k.and_then(|exp| nm1.checked_pow(exp - 1))
+                                        .and_then(|p| n.checked_mul(p))
+                                        .and_then(|v| usize::try_from(v).ok())
+                                },
+                                _ => {
+                                    // (num_nodes - 1)^num_intermediate_nodes
+                                    k.and_then(|exp| nm1.checked_pow(exp))
+                                        .and_then(|v| usize::try_from(v).ok())
+                                },
                             }
                         },
-                        (false, false) => {
-                            // (num_nodes) * (num_nodes - 1)^(num_intermediate_nodes - 1)
-                            num_nodes
-                                .saturating_sub(1)
-                                .checked_pow(num_intermediate_nodes.saturating_sub(1))
-                                .and_then(|num| num_nodes.checked_mul(num))
-                        },
-                        _ => {
-                            // (num_nodes - 1)^num_intermediate_nodes
-                            (num_nodes.saturating_sub(1)).checked_pow(num_intermediate_nodes)
-                        },
-                    })
-                    .unwrap_or_else(|| {
+                    };
+
+                    exact.unwrap_or_else(|| {
                         log::warn!(
                             "OverflowError: overflow occurred when computing the total number of \
                              paths, defaulting to maximum value {}.",
@@ -613,7 +641,7 @@ pub mod directed {
         #[inline]
         pub fn from_adjacency_matrix(adjacency_matrix: &ArrayView2<bool>) -> Self {
             #[cfg(not(tarpaulin_include))]
-            debug_assert!(
+            assert!(
                 adjacency_matrix.is_square(),
                 "'adjacency_matrix' must be square"
             );
@@ -642,7 +670,7 @@ pub mod directed {
 
             if let Some(to_adjacency) = to_adjacency {
                 #[cfg(not(tarpaulin_include))]
-                debug_assert!(
+                assert!(
                     to_adjacency.len() == self.num_nodes(),
                     "'to_adjacency' must have exactly 'num_node' elements"
                 );
@@ -661,7 +689,7 @@ pub mod directed {
 
             let mut from_edges: Vec<NodeId> = if let Some(from_adjacency) = from_adjacency {
                 #[cfg(not(tarpaulin_include))]
-                debug_assert!(
+                assert!(
                     from_adjacency.len() == self.num_nodes(),
                     "'from_adjacency' must have exactly 'num_node' elements"
                 );
@@ -686,6 +714,41 @@ pub mod directed {
             self.edges_list.push(vec![]);
 
             (from, to)
+        }
+    }
+
+    impl DiGraph {
+        #[inline]
+        pub fn all_paths(
+            &self,
+            from_: NodeId,
+            to: NodeId,
+            depth: usize,
+            include_from_and_to: bool,
+        ) -> AllPathsFromDiGraphIter {
+            AllPathsFromDiGraphIter::new(self.clone(), from_, to, depth, include_from_and_to)
+        }
+
+        #[inline]
+        pub fn all_paths_array_chunks(
+            &self,
+            from_: NodeId,
+            to: NodeId,
+            depth: usize,
+            include_from_and_to: bool,
+            chunk_size: usize,
+        ) -> AllPathsFromDiGraphChunksIter {
+            assert!(chunk_size > 0, "'chunk_size' must be strictly positive");
+            AllPathsFromDiGraphChunksIter {
+                iter: AllPathsFromDiGraphIter::new(
+                    self.clone(),
+                    from_,
+                    to,
+                    depth,
+                    include_from_and_to,
+                )
+                .into_array_chunks_iter(chunk_size),
+            }
         }
     }
 
@@ -733,8 +796,12 @@ pub mod directed {
         fn py_from_adjacency_matrix(
             _: Bound<'_, PyType>,
             adjacency_matrix: PyReadonlyArray2<'_, bool>,
-        ) -> Self {
-            Self::from_adjacency_matrix(&adjacency_matrix.as_array())
+        ) -> PyResult<Self> {
+            let view = adjacency_matrix.as_array();
+            if !view.is_square() {
+                return Err(PyValueError::new_err("'adjacency_matrix' must be square"));
+            }
+            Ok(Self::from_adjacency_matrix(&view))
         }
 
         /// Create a directed graph from a complete graph.
@@ -794,18 +861,31 @@ pub mod directed {
             direct_path: bool,
             from_adjacency: Option<PyReadonlyArray1<'_, bool>>,
             to_adjacency: Option<PyReadonlyArray1<'_, bool>>,
-        ) -> (NodeId, NodeId) {
-            self.insert_from_and_to_nodes(
-                direct_path,
-                from_adjacency
-                    .as_ref()
-                    .map(|py_arr| py_arr.as_array())
-                    .as_ref(),
-                to_adjacency
-                    .as_ref()
-                    .map(|py_arr| py_arr.as_array())
-                    .as_ref(),
-            )
+        ) -> PyResult<(NodeId, NodeId)> {
+            let from_view = from_adjacency.as_ref().map(|py_arr| py_arr.as_array());
+            let to_view = to_adjacency.as_ref().map(|py_arr| py_arr.as_array());
+            let num_nodes = self.num_nodes();
+
+            if let Some(ref arr) = from_view {
+                if arr.len() != num_nodes {
+                    return Err(PyValueError::new_err(format!(
+                        "'from_adjacency' must have exactly 'num_nodes' ({num_nodes}) elements, \
+                         got {}",
+                        arr.len()
+                    )));
+                }
+            }
+            if let Some(ref arr) = to_view {
+                if arr.len() != num_nodes {
+                    return Err(PyValueError::new_err(format!(
+                        "'to_adjacency' must have exactly 'num_nodes' ({num_nodes}) elements, got \
+                         {}",
+                        arr.len()
+                    )));
+                }
+            }
+
+            Ok(self.insert_from_and_to_nodes(direct_path, from_view.as_ref(), to_view.as_ref()))
         }
 
         /// Disconnect one or more nodes from the graph.
@@ -829,11 +909,14 @@ pub mod directed {
         #[pyo3(signature = (*nodes, fast_mode=true))]
         #[pyo3(text_signature = "(self, *nodes, fast_mode=True)")]
         pub fn disconnect_nodes(&mut self, mut nodes: Vec<usize>, fast_mode: bool) -> PyResult<()> {
-            for i in nodes.iter() {
-                self.edges_list
-                    .get_mut(*i)
-                    .ok_or_else(|| PyIndexError::new_err(format!("Node {i} is out-of-bounds")))?
-                    .clear();
+            let num_nodes = self.num_nodes();
+            for &i in &nodes {
+                if i >= num_nodes {
+                    return Err(PyIndexError::new_err(format!("Node {i} is out-of-bounds")));
+                }
+            }
+            for &i in &nodes {
+                self.edges_list[i].clear();
             }
 
             if !fast_mode {
@@ -921,16 +1004,22 @@ pub mod directed {
         ///
         /// Returns:
         ///     AllPathsFromDiGraphIter: An iterator over all paths.
+        #[pyo3(name = "all_paths")]
         #[pyo3(signature = (from_, to, depth, *, include_from_and_to = true))]
         #[pyo3(text_signature = "(self, from_, to, depth, *, include_from_and_to = True)")]
-        pub fn all_paths(
+        fn py_all_paths(
             &self,
             from_: NodeId,
             to: NodeId,
             depth: usize,
             include_from_and_to: bool,
-        ) -> AllPathsFromDiGraphIter {
-            AllPathsFromDiGraphIter::new(self.clone(), from_, to, depth, include_from_and_to)
+        ) -> PyResult<AllPathsFromDiGraphIter> {
+            if from_ >= self.num_nodes() {
+                return Err(PyIndexError::new_err(format!(
+                    "Node {from_} is out-of-bounds"
+                )));
+            }
+            Ok(self.all_paths(from_, to, depth, include_from_and_to))
         }
 
         /// Return an array of all paths of length ``depth``
@@ -957,10 +1046,17 @@ pub mod directed {
             to: NodeId,
             depth: usize,
             include_from_and_to: bool,
-        ) -> Bound<'py, PyArray2<NodeId>> {
-            AllPathsFromDiGraphIter::new(self.clone(), from_, to, depth, include_from_and_to)
-                .collect_array()
-                .into_pyarray(py)
+        ) -> PyResult<Bound<'py, PyArray2<NodeId>>> {
+            if from_ >= self.num_nodes() {
+                return Err(PyIndexError::new_err(format!(
+                    "Node {from_} is out-of-bounds"
+                )));
+            }
+            Ok(
+                AllPathsFromDiGraphIter::new(self.clone(), from_, to, depth, include_from_and_to)
+                    .collect_array()
+                    .into_pyarray(py),
+            )
         }
 
         /// Return an iterator over all paths of length ``depth``
@@ -980,30 +1076,31 @@ pub mod directed {
         /// Returns:
         ///     AllPathsFromDiGraphChunksIter:
         ///         An iterator over all paths, as array chunks.
+        #[pyo3(name = "all_paths_array_chunks")]
         #[pyo3(signature = (from_, to, depth, *, include_from_and_to = true, chunk_size = 1000))]
         #[pyo3(
             text_signature = "(self, from_, to, depth, *, include_from_and_to = True, chunk_size \
                               = 1000)"
         )]
-        pub fn all_paths_array_chunks(
+        fn py_all_paths_array_chunks(
             &self,
             from_: NodeId,
             to: NodeId,
             depth: usize,
             include_from_and_to: bool,
             chunk_size: usize,
-        ) -> AllPathsFromDiGraphChunksIter {
-            assert!(chunk_size > 0, "'chunk_size' must be strictly positive");
-            AllPathsFromDiGraphChunksIter {
-                iter: AllPathsFromDiGraphIter::new(
-                    self.clone(),
-                    from_,
-                    to,
-                    depth,
-                    include_from_and_to,
-                )
-                .into_array_chunks_iter(chunk_size),
+        ) -> PyResult<AllPathsFromDiGraphChunksIter> {
+            if from_ >= self.num_nodes() {
+                return Err(PyIndexError::new_err(format!(
+                    "Node {from_} is out-of-bounds"
+                )));
             }
+            if chunk_size == 0 {
+                return Err(PyValueError::new_err(
+                    "'chunk_size' must be strictly positive",
+                ));
+            }
+            Ok(self.all_paths_array_chunks(from_, to, depth, include_from_and_to, chunk_size))
         }
     }
 

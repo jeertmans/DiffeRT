@@ -203,3 +203,40 @@ class TestDiGraph:
         assert list(graph.all_paths(0, 1, depth)) == []
         assert graph.all_paths_array(0, 1, depth).shape == (0, depth)
         assert list(graph.all_paths_array_chunks(0, 1, depth, chunk_size=2)) == []
+
+    def test_input_validation_errors(self) -> None:
+        cg = CompleteGraph(3)
+        with pytest.raises(ValueError, match="chunk_size"):
+            _ = cg.all_paths_array_chunks(0, 1, depth=3, chunk_size=0)
+
+        with pytest.raises(ValueError, match="square"):
+            _ = DiGraph.from_adjacency_matrix(np.ones((2, 4), dtype=bool))
+
+        dg = DiGraph.from_complete_graph(cg)
+        with pytest.raises(ValueError, match="from_adjacency"):
+            _ = dg.insert_from_and_to_nodes(
+                from_adjacency=np.ones(2, dtype=bool),
+            )
+        with pytest.raises(ValueError, match="to_adjacency"):
+            _ = dg.insert_from_and_to_nodes(
+                to_adjacency=np.ones(4, dtype=bool),
+            )
+        with pytest.raises(IndexError, match="out-of-bounds"):
+            _ = dg.all_paths(10, 1, depth=3)
+        with pytest.raises(ValueError, match="chunk_size"):
+            _ = dg.all_paths_array_chunks(0, 1, depth=3, chunk_size=0)
+
+        # Atomic disconnect_nodes: out-of-bounds later index leaves graph unchanged.
+        before = dg.all_paths_array(0, 1, depth=3)
+        with pytest.raises(IndexError, match="out-of-bounds"):
+            dg.disconnect_nodes(0, 99)
+        after = dg.all_paths_array(0, 1, depth=3)
+        np.testing.assert_equal(before, after)
+
+    def test_complete_graph_single_node_no_underflow(self) -> None:
+        it = CompleteGraph(1).all_paths(0, 0, depth=4)
+        assert len(it) == 0
+        assert it.count() == 0
+        it_ext = CompleteGraph(1).all_paths(1, 2, depth=3)
+        assert len(it_ext) == 1
+        assert it_ext.count() == 1
