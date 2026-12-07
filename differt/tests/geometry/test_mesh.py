@@ -2146,3 +2146,21 @@ class TestMeshDiffraction:
             assert val.dtype == jnp.float64
             chex.assert_trees_all_close(val, jnp.asarray(2.0, dtype=jnp.float64))
             chex.assert_trees_all_close(grad, jnp.asarray(1.0, dtype=jnp.float64))
+
+    def test_sample_quads_objects_and_jit_plane_rotate(self, key: PRNGKeyArray) -> None:
+        two_boxes = (
+            Mesh.box(1.0, 1.0, 1.0) + Mesh.box(2.0, 2.0, 2.0)
+        ).set_assume_quads()
+        sampled = two_boxes.sample(1, by_masking=True, sample_objects=True, key=key)
+        assert sampled.mask is not None
+        assert sampled.mask.shape == (two_boxes.num_triangles,)
+        assert int(sampled.mask.sum()) % 2 == 0
+
+        @jax.jit
+        def make_plane(angle: Float[Array, ""]) -> Float[Array, "4 3"]:
+            return Mesh.plane(
+                jnp.zeros(3), normal=jnp.array([0.0, 0.0, 1.0]), rotate=angle
+            ).vertices
+
+        verts = make_plane(jnp.asarray(0.5))
+        assert jnp.all(jnp.isfinite(verts))

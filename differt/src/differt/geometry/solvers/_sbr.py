@@ -193,8 +193,9 @@ def _sbr_trace(
     """
     _ensure_warp_init()
     triangles = mesh.triangles
-    if mesh.mask is not None:
-        triangles = jnp.where(mesh.mask[:, None], mesh.triangles, 0)
+    effective_mask = mesh._effective_mask()  # ruff: ignore[private-member-access]
+    if effective_mask is not None:
+        triangles = jnp.where(effective_mask[:, None], mesh.triangles, 0)
 
     num_rays = flat_ray_origins.shape[0]
 

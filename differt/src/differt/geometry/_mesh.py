@@ -401,8 +401,12 @@ class _MeshVerticesUpdateRef(Generic[_T]):
 
     def _triangles_index(self, **kwargs: Unpack[_GetIndexingKwargs]) -> _Index:
         index = self.mesh.triangles.at[self.index, :].get(**kwargs).reshape(-1)
-        return jnp.unique(
-            index, size=len(index), fill_value=self.mesh.vertices.shape[0]
+        num_vertices = self.mesh.vertices.shape[0]
+        unique = jnp.unique(index, size=len(index), fill_value=num_vertices)
+        return jnp.where(
+            unique < num_vertices,
+            unique,
+            num_vertices + jnp.arange(len(index), dtype=unique.dtype),
         )
 
     def get(
@@ -670,6 +674,15 @@ class Mesh(eqx.Module):
             and (key.step is None or key.step == 1)
         ):
             return self
+        new_triangles = self.triangles[key, :]
+        keep_quads = (
+            self.assume_quads
+            and isinstance(key, slice)
+            and (key.step is None or key.step == 1)
+            and (key.start is None or key.start % 2 == 0)
+            and (key.stop is None or key.stop % 2 == 0)
+            and (new_triangles.shape[0] % 2 == 0)
+        )
         return eqx.tree_at(
             lambda m: (
                 m.vertices,
@@ -677,15 +690,17 @@ class Mesh(eqx.Module):
                 m.face_colors,
                 m.face_materials,
                 m.object_bounds,
+                m.assume_quads,
                 m.mask,
             ),
             self,
             (
                 self.vertices,
-                self.triangles[key, :],
+                new_triangles,
                 self.face_colors[key, :] if self.face_colors is not None else None,
                 self.face_materials[key] if self.face_materials is not None else None,
                 None,
+                keep_quads,
                 self.mask[key] if self.mask is not None else None,
             ),
             is_leaf=lambda x: x is None,
@@ -704,6 +719,16 @@ class Mesh(eqx.Module):
             yield self
         else:
             for start, stop in self.object_bounds:
+                sub_triangles = self.triangles.at[start:stop, :].get(
+                    **_AT_INDEXING_KWARGS,
+                )
+                used_indices = jnp.unique(sub_triangles.reshape(-1))
+                lookup = jnp.empty((self.vertices.shape[0],), dtype=sub_triangles.dtype)
+                lookup = lookup.at[used_indices].set(
+                    jnp.arange(used_indices.shape[0], dtype=sub_triangles.dtype)
+                )
+                sub_vertices = self.vertices[used_indices, :]
+                sub_triangles = lookup[sub_triangles]
                 yield eqx.tree_at(
                     lambda m: (
                         m.vertices,
@@ -715,10 +740,8 @@ class Mesh(eqx.Module):
                     ),
                     self,
                     (
-                        self.vertices,
-                        self.triangles.at[start:stop, :].get(
-                            **_AT_INDEXING_KWARGS,
-                        ),
+                        sub_vertices,
+                        sub_triangles,
                         self.face_colors.at[start:stop, :].get(
                             **_AT_INDEXING_KWARGS,
                         )
@@ -1155,13 +1178,19 @@ class Mesh(eqx.Module):
         # Using self.triangle_vertices is important because, e.g., as a result of using
         # __getitem__, some vertices in 'self.vertices' may no longer be used by this mesh.
         vertices = self.triangle_vertices
+        if vertices.shape[0] == 0:
+            return jnp.zeros((2, 3), dtype=vertices.dtype)
         where = self.mask[:, None, None] if self.mask is not None else None
-        return jnp.vstack(
-            (
-                jnp.min(vertices, axis=(0, 1), initial=+jnp.inf, where=where),
-                jnp.max(vertices, axis=(0, 1), initial=-jnp.inf, where=where),
-            ),
-        )
+        raw_bbox = jnp.vstack((
+            jnp.min(vertices, axis=(0, 1), initial=+jnp.inf, where=where),
+            jnp.max(vertices, axis=(0, 1), initial=-jnp.inf, where=where),
+        ))
+        if self.mask is not None:
+            has_active = jnp.any(self.mask)
+            return jnp.where(
+                has_active, raw_bbox, jnp.zeros((2, 3), dtype=vertices.dtype)
+            )
+        return raw_bbox
 
     if TYPE_CHECKING:
 
@@ -1278,10 +1307,11 @@ class Mesh(eqx.Module):
         Returns:
             A new mesh instance keeping only active triangles.
         """
-        if self.mask is None:
+        effective_mask = self._effective_mask()
+        if effective_mask is None:
             return jax.tree.map(lambda m: m, self)
 
-        triangles = self.triangles[self.mask, :]
+        triangles = self.triangles[effective_mask, :]
         # We will need to re-index the vertices, so we first get the unique vertex indices used by the active triangles,
         used_indices = jnp.unique(triangles.reshape(-1))
         # Then we create a lookup table to re-index the triangles, where the indices of the used vertices are replaced by their new indices.
@@ -1306,10 +1336,10 @@ class Mesh(eqx.Module):
             (
                 vertices,
                 triangles,
-                self.face_colors[self.mask, :]
+                self.face_colors[effective_mask, :]
                 if self.face_colors is not None
                 else None,
-                self.face_materials[self.mask]
+                self.face_materials[effective_mask]
                 if self.face_materials is not None
                 else None,
                 None,
@@ -1984,7 +2014,7 @@ class Mesh(eqx.Module):
 
         vertices = s * jnp.array([u + v, v - u, -u - v, u - v])
 
-        if rotate:
+        if rotate is not None:
             rotation_matrix = rotation_matrix_along_axis(rotate, normal)
             vertices = (rotation_matrix @ vertices.T).T
 
@@ -2327,6 +2357,9 @@ class Mesh(eqx.Module):
                 msg = "Cannot preserve 'object_bounds' when 'by_masking' is True and 'sample_objects' is False."
                 raise ValueError(msg)
             if isinstance(size, int):
+                if size < 0 or size > num:
+                    msg = f"'size' must be between 0 and {num}, got {size}."
+                    raise ValueError(msg)
                 mask = jnp.zeros(num, dtype=bool)
                 mask = mask.at[:size].set(True)
                 mask = jax.random.permutation(key, mask)
@@ -2335,12 +2368,11 @@ class Mesh(eqx.Module):
 
             if sample_objects:
                 indices = jnp.arange(self.num_triangles)
-                indices_inside_bounds = (
-                    self.object_bounds[:, 0] <= indices[:, None]  # type: ignore[ty:not-subscriptable]
-                ) & (indices[:, None] < self.object_bounds[:, 1])  # type: ignore[ty:not-subscriptable]
-                triangle_indices = indices_inside_bounds.argmax(
-                    axis=1
-                )  # Exactly one bound should be true for each triangle
+                triangle_indices = jnp.searchsorted(
+                    self.object_bounds[:, 1],  # type: ignore[ty:not-subscriptable]
+                    indices,
+                    side="right",
+                )
                 mask = jnp.take(
                     mask,
                     triangle_indices,
@@ -2357,6 +2389,9 @@ class Mesh(eqx.Module):
             )
 
         if isinstance(size, int):
+            if size < 0:
+                msg = f"'size' must be non-negative, got {size}."
+                raise ValueError(msg)
             indices = jax.random.choice(
                 key,
                 num,
@@ -2368,11 +2403,14 @@ class Mesh(eqx.Module):
             raise TypeError(msg)
 
         if sample_objects:
-            indices = jnp.concatenate([
-                jnp.arange(self.object_bounds[i, 0], self.object_bounds[i, 1])  # type: ignore[ty:not-subscriptable]
-                for i in indices
-            ])
-        if self.assume_quads:
+            if indices.size == 0:
+                indices = jnp.empty((0,), dtype=int)
+            else:
+                indices = jnp.concatenate([
+                    jnp.arange(self.object_bounds[i, 0], self.object_bounds[i, 1])  # type: ignore[ty:not-subscriptable]
+                    for i in indices
+                ])
+        if self.assume_quads and not sample_objects:
             indices *= 2
 
         if preserve and self.object_bounds is not None:
@@ -2392,7 +2430,7 @@ class Mesh(eqx.Module):
         else:
             object_bounds = None
 
-        if self.assume_quads:
+        if self.assume_quads and not sample_objects:
             indices = jnp.stack((indices, indices + 1), axis=-1).reshape(-1)
 
         return eqx.tree_at(
@@ -2818,7 +2856,7 @@ class Mesh(eqx.Module):
         y_scale: Float[ArrayLike, ""] = 1.0,
         z: Float[ArrayLike, ""] | None = None,
         material_name: str = "itu_concrete",
-        face_color: Float[ArrayLike, "3"] = jnp.array([0.539, 0.539, 0.539]),
+        face_color: Float[ArrayLike, "3"] | None = None,
     ) -> Self:
         """
         Add a ground plane to this mesh.
@@ -2891,11 +2929,16 @@ class Mesh(eqx.Module):
         ])
         triangles = jnp.array([[0, 1, 2], [0, 2, 3]], dtype=int)
 
+        if face_color is None:
+            face_color = jnp.array([0.539, 0.539, 0.539], dtype=self.vertices.dtype)
+        else:
+            face_color = jnp.asarray(face_color, dtype=self.vertices.dtype)
+
         ground = Mesh(
             vertices=vertices,
             triangles=triangles,
             object_bounds=jnp.array([[0, 2]]),
-            face_colors=jnp.array([face_color, face_color]),
+            face_colors=jnp.stack((face_color, face_color), axis=0),
             face_materials=jnp.array([0, 0]),
             material_names=(material_name,),
             assume_quads=True,
@@ -2969,7 +3012,7 @@ class Mesh(eqx.Module):
         flat_max_t = max_t.reshape(-1)
 
         triangles = self.triangles
-        effective_mask = self.mask
+        effective_mask = self._effective_mask()
         if effective_mask is not None:
             triangles = jnp.where(effective_mask[:, None], self.triangles, 0)
 
@@ -3036,7 +3079,7 @@ class Mesh(eqx.Module):
         flat_ray_directions = ray_directions.reshape(-1, 3)
 
         triangles = self.triangles
-        effective_mask = self.mask
+        effective_mask = self._effective_mask()
         if effective_mask is not None:
             triangles = jnp.where(effective_mask[:, None], self.triangles, 0)
 
@@ -3091,7 +3134,7 @@ class Mesh(eqx.Module):
             (triangle_vertices, triangle_centers), axis=-2
         ).reshape(*triangle_vertices.shape[:-3], -1, 3)
 
-        active_triangles = self.mask
+        active_triangles = self._effective_mask()
         if active_triangles is not None:
             active_vertices = jnp.repeat(active_triangles, 4, axis=-1)
         else:
@@ -3180,6 +3223,14 @@ class Mesh(eqx.Module):
             Exterior wedge parameter ``n`` for each half-edge.
         """
         return _mesh_wedge_angles(mask, n0, nn)
+
+    def _effective_mask(self) -> Bool[Array, " num_triangles"] | None:
+        """Return the effective triangle mask, enforcing quad-pair activation when ``assume_quads`` is set."""
+        if self.mask is None:
+            return None
+        if self.assume_quads:
+            return jnp.repeat(self.mask[0::2] & self.mask[1::2], 2)
+        return self.mask
 
 
 @eqx.filter_jit
