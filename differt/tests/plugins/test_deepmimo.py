@@ -47,18 +47,29 @@ def test_export(key: PRNGKeyArray) -> None:
     scene = Scene(mesh=mesh, transmitters=transmitters, receivers=receivers)
 
     frequency = 2.4e9  # 2.4 GHz
-    for order in [0, 1, 2]:
-        paths = cast("TracedPaths", scene.trace_paths(order=order, solver="exhaustive"))
+    orders = [0, 1, 2]
+    paths_by_order = [
+        cast("TracedPaths", scene.trace_paths(order=order, solver="exhaustive"))
+        for order in orders
+    ]
+    chunks_by_order = [
+        list(
+            cast(
+                "Iterator[TracedPaths]",
+                scene.trace_paths(
+                    order=order, solver=ExhaustivePathTracer(chunk_size=100)
+                ),
+            )
+        )
+        for order in orders
+    ]
+    for paths, path_chunks in zip(paths_by_order, chunks_by_order, strict=True):
         dm = deepmimo.export(paths=paths, scene=scene, frequency=frequency)
         assert dm.num_tx == num_tx
         assert dm.num_rx == num_rx
         assert dm.num_paths == paths.vertices.shape[-3]
-        paths_iter = cast(
-            "Iterator[TracedPaths]",
-            scene.trace_paths(order=order, solver=ExhaustivePathTracer(chunk_size=100)),
-        )
         dm = deepmimo.export(
-            paths=paths_iter,
+            paths=iter(path_chunks),
             scene=scene,
             radio_materials=materials,
             frequency=frequency,
@@ -67,21 +78,11 @@ def test_export(key: PRNGKeyArray) -> None:
         assert dm.num_rx == num_rx
         assert dm.num_paths == paths.vertices.shape[-3]
 
-    paths_iter = (
-        cast("TracedPaths", scene.trace_paths(order=order, solver="exhaustive"))
-        for order in [0, 1, 2]
-    )
-    dm = deepmimo.export(paths=paths_iter, scene=scene, frequency=frequency)
+    dm = deepmimo.export(paths=iter(paths_by_order), scene=scene, frequency=frequency)
     assert dm.num_tx == num_tx
     assert dm.num_rx == num_rx
     num_paths = dm.num_paths
-    paths_iter_iter = chain.from_iterable(
-        cast(
-            "Iterator[TracedPaths]",
-            scene.trace_paths(order=order, solver=ExhaustivePathTracer(chunk_size=100)),
-        )
-        for order in [0, 1, 2]
-    )
+    paths_iter_iter = chain.from_iterable(chunks_by_order)
     dm = deepmimo.export(paths=paths_iter_iter, scene=scene, frequency=frequency)
     assert dm.num_tx == num_tx
     assert dm.num_rx == num_rx
@@ -106,13 +107,10 @@ def test_export(key: PRNGKeyArray) -> None:
     )
 
 
-@pytest.mark.slow
-@pytest.mark.parametrize("tx_polarization", ["V", "H"])
-@pytest.mark.parametrize("rx_polarization", ["V", "H"])
-def test_match_sionna_on_simple_street_canyon(
-    tx_polarization: Literal["V", "H"],
-    rx_polarization: Literal["V", "H"],
-) -> None:
+@pytest.fixture(scope="module")
+def sionna_canyon_deepmimo_setup() -> tuple[
+    str, Scene, MaterialsDict, list[TracedPaths]
+]:
     mi = pytest.importorskip("mitsuba", reason="mitsuba not installed")
     try:
         mi.set_variant("llvm_ad_mono_polarized")
@@ -121,10 +119,42 @@ def test_match_sionna_on_simple_street_canyon(
     sionna = pytest.importorskip("sionna", reason="sionna not installed")
     file = sionna.rt.scene.simple_street_canyon
 
-    sionna_scene = sionna.rt.load_scene(file)
     differt_scene = Scene.load_xml(
         file, materials=MaterialsDict(materials)
-    ).set_assume_quads()  # Faster RT
+    ).set_assume_quads()
+    differt_scene = eqx.tree_at(
+        lambda s: (s.transmitters, s.receivers),
+        differt_scene,
+        (jnp.array([-33.0, 0.0, 32.0]), jnp.array([20.0, 0.0, 2.0])),
+    )
+    custom_materials = MaterialsDict({
+        name: eqx.tree_at(lambda m: m.thickness, mat, replace=0.1)
+        for name, mat in materials.items()
+    })
+    max_order = 3
+    masked_paths = [
+        paths.masked()
+        for order in range(max_order + 1)
+        for paths in differt_scene.trace_paths(
+            order=order,
+            solver=ExhaustivePathTracer(chunk_size=100_000),
+        )
+    ]
+    return file, differt_scene, custom_materials, masked_paths
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("tx_polarization", ["V", "H"])
+@pytest.mark.parametrize("rx_polarization", ["V", "H"])
+def test_match_sionna_on_simple_street_canyon(
+    tx_polarization: Literal["V", "H"],
+    rx_polarization: Literal["V", "H"],
+    sionna_canyon_deepmimo_setup: tuple[str, Scene, MaterialsDict, list[TracedPaths]],
+) -> None:
+    sionna = pytest.importorskip("sionna", reason="sionna not installed")
+    file, differt_scene, custom_materials, masked_paths = sionna_canyon_deepmimo_setup
+
+    sionna_scene = sionna.rt.load_scene(file)
 
     sionna_scene.tx_array = sionna.rt.PlanarArray(
         num_rows=1,
@@ -152,37 +182,13 @@ def test_match_sionna_on_simple_street_canyon(
 
     sionna_scene.add(rx)
 
-    differt_scene = eqx.tree_at(
-        lambda s: s.transmitters,
-        differt_scene,
-        replace=tx.position.jax().reshape(3),
-    )
-
-    differt_scene = eqx.tree_at(
-        lambda s: s.receivers,
-        differt_scene,
-        replace=rx.position.jax().reshape(3),
-    )
-
     max_order = 3
 
     sionna_solver = sionna.rt.PathSolver()
     sionna_paths = sionna_solver(sionna_scene, max_depth=max_order, refraction=False)
 
-    custom_materials = MaterialsDict({
-        name: eqx.tree_at(lambda m: m.thickness, mat, replace=0.1)
-        for name, mat in materials.items()
-    })
-
     dm = deepmimo.export(
-        paths=(
-            paths.masked()
-            for order in range(max_order + 1)
-            for paths in differt_scene.trace_paths(
-                order=order,
-                solver=ExhaustivePathTracer(chunk_size=100_000),
-            )
-        ),
+        paths=iter(masked_paths),
         scene=differt_scene,
         frequency=sionna_scene.frequency.jax().item(0),
         include_primitives=True,
@@ -279,3 +285,36 @@ def test_match_sionna_on_simple_street_canyon(
         10.0 * jnp.log10(jnp.abs(a) ** 2 / z_0)[valid],
         atol=1e-3,
     )
+
+
+def test_export_multi_order_aoa_zenith_and_iter_paths() -> None:
+    mesh = Mesh.plane(
+        jnp.array([0.0, 0.0, -2.0]),
+        normal=jnp.array([0.0, 0.0, 1.0]),
+        side_length=20.0,
+    ).set_materials("Concrete")
+    scene = Scene(
+        mesh=mesh,
+        transmitters=jnp.array([[0.0, 0.0, 0.0]]),
+        receivers=jnp.array([[1.0, 1.0, 1.0]]),
+    )
+    paths = scene.trace_paths(order=[0, 1])
+    dm_zen = deepmimo.export(paths=paths, scene=scene, frequency=3.5e9)
+    dm_el = deepmimo.export(paths=paths, scene=scene, frequency=3.5e9, zenith=False)
+
+    # Order-0 LOS path arrives from (-1, -1, -1)/sqrt(3): zenith != 90, az == -135
+    los_mask = (dm_zen.inter[..., 0] == -1) & dm_zen.mask
+    assert bool(jnp.any(los_mask))
+    chex.assert_trees_all_close(dm_zen.aoa_az[los_mask], jnp.array([-135.0]), atol=1e-3)
+    chex.assert_trees_all_close(
+        dm_el.aoa_el[los_mask], 90.0 - dm_zen.aoa_el[los_mask], atol=1e-4
+    )
+
+    # Shallow asdict preserves array identity without deep copy
+    d = dm_zen.asdict()
+    assert d["power"] is dm_zen.power
+
+    # iter_paths yields 3D arrays matching (num_valid_for_order, order + 2, 3)
+    yielded = list(dm_zen.iter_paths())
+    assert len(yielded) == 2
+    assert all(p.ndim == 3 and p.shape[-1] == 3 for p in yielded)
