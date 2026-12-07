@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use numpy::ndarray::parallel::prelude::*;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyType};
 
 use super::sionna::{Material, SionnaScene};
@@ -57,6 +58,9 @@ struct Scene {
     /// differt_core.geometry.Mesh: The scene mesh.
     #[pyo3(get)]
     mesh: Mesh,
+    /// differt_core.geometry.SionnaScene: The parsed Sionna XML scene metadata.
+    #[pyo3(get)]
+    sionna_scene: SionnaScene,
 }
 
 #[pymethods]
@@ -70,8 +74,8 @@ impl Scene {
     ///     Scene: The corresponding scene.
     #[classmethod]
     #[pyo3(name = "load_xml")]
-    fn py_load_xml(_cls: &Bound<'_, PyType>, file: PathBuf) -> PyResult<Self> {
-        Self::load_xml(&file)
+    fn py_load_xml(cls: &Bound<'_, PyType>, file: PathBuf) -> PyResult<Self> {
+        cls.py().allow_threads(|| Self::load_xml(&file))
     }
 }
 impl Scene {
@@ -92,46 +96,45 @@ impl Scene {
             .map(|m| m.name.as_str())
             .collect();
 
+        // Load and transform all shapes in parallel while preserving deterministic XML order.
+        type LoadedShape = (Mesh, Option<[f32; 3]>, Option<String>);
+        let shapes: Vec<_> = sionna.shapes.values().collect();
+        let loaded_shapes: Vec<PyResult<Option<LoadedShape>>> = shapes
+            .into_par_iter()
+            .map(|shape| {
+                let mesh_file_path = folder.join(&shape.file);
+                let mut other_mesh = match shape.r#type.as_str() {
+                    "obj" => Mesh::load_obj(&mesh_file_path)?,
+                    "ply" => Mesh::load_ply(&mesh_file_path)?,
+                    ty => {
+                        log::warn!("Unsupported shape type {ty}, skipping.");
+                        return Ok(None);
+                    },
+                };
+
+                if let Some(matrix) = &shape.to_world {
+                    other_mesh.transform(matrix);
+                }
+
+                let material = sionna.materials.get(&shape.material_id);
+                let color = material.map(|mat| mat.color);
+                let material_name = material.map(|mat| {
+                    resolved_material_name(mat, &non_uniform_names, &thicknessless_names)
+                });
+
+                Ok(Some((other_mesh, color, material_name)))
+            })
+            .collect();
+
         let mut mesh = Mesh::default();
 
-        for (_, shape) in sionna.shapes.into_iter() {
-            let mesh_file_path = folder.join(shape.file);
-            let mut other_mesh = match shape.r#type.as_str() {
-                "obj" => Mesh::load_obj(&mesh_file_path)?,
-                "ply" => Mesh::load_ply(&mesh_file_path)?,
-                ty => {
-                    log::warn!("Unsupported shape type {ty}, skipping.");
-                    continue;
-                },
+        for item in loaded_shapes {
+            let Some((mut other_mesh, color, material_name)) = item? else {
+                continue;
             };
 
-            if let Some(matrix) = &shape.to_world {
-                other_mesh.transform(matrix);
-            }
-
-            let material = sionna.materials.get(&shape.material_id);
-
-            let color = material.map(|mat| mat.color);
-
-            // Materials whose name is shared by another, differently
-            // configured material (currently, only 'thickness' can differ)
-            // are kept under their unique XML id, so the two remain
-            // distinguishable; every other material still shares the
-            // generic, ITU-type-derived name, matching the previous
-            // behavior (and keeping it resolvable against the built-in ITU
-            // materials database, e.g. via `differt.em.materials_from_sionna`).
-            // A material with no 'thickness' override of its own is never
-            // renamed, even if its name collides with a differently
-            // configured one: 'differt.em._material._populate_materials'
-            // only ever creates a distinct, id-keyed entry for a material
-            // that actually carries a 'thickness' (see its own leading
-            // 'if mat.thickness is None: continue'), so keying a
-            // thickness-less shape by id here would leave it without any
-            // matching entry in the Python-side materials mapping.
-            let material_name = material
-                .map(|mat| resolved_material_name(mat, &non_uniform_names, &thicknessless_names));
-
             if material_name.is_some() {
+                // Drop any `.mtl`-derived names before applying the XML override.
                 other_mesh.clear_materials();
             }
             other_mesh.set_face_color(color.as_ref());
@@ -139,7 +142,10 @@ impl Scene {
 
             mesh.append(&mut other_mesh);
         }
-        Ok(Self { mesh })
+        Ok(Self {
+            mesh,
+            sionna_scene: sionna,
+        })
     }
 }
 

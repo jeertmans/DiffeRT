@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-changed)=
+### Changed
+
+- Optimized `differt_core` mesh/scene I/O and {meth}`Scene.load_xml<differt.geometry.Scene.load_xml>` with Rayon parallel shape loading, direct `PyArray2` slice copies, GIL release, and single-pass XML parsing via `Scene.sionna_scene` (by <gh-user:jeertmans>, in <gh-pr:596>).
+
 (changelog-unreleased-fixed)=
 ### Fixed
 

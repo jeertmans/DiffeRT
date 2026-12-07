@@ -566,8 +566,7 @@ class Scene(eqx.Module):
             materials = _default_materials
 
         core_scene = differt_core.geometry.Scene.load_xml(file)
-        sionna_scene = differt_core.geometry.SionnaScene.load_xml(file)
-        _populate_materials(sionna_scene.materials.values(), materials)
+        _populate_materials(core_scene.sionna_scene.materials.values(), materials)
         return cls.from_core(core_scene)
 
     @classmethod
