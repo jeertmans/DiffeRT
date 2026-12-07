@@ -2103,3 +2103,12 @@ class TestMeshDiffraction:
             num_rays=100,
         )
         chex.assert_trees_all_equal(got, expected)
+
+    def test_triangle_contains_vertex_rejects_extended_edge(self) -> None:
+        tri = jnp.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        outside = jnp.array([5.0, 0.0, 0.0])
+        assert not bool(
+            triangle_contains_vertex_assuming_inside_same_plane(tri, outside)
+        )
+        inside = jnp.array([0.25, 0.25, 0.0])
+        assert bool(triangle_contains_vertex_assuming_inside_same_plane(tri, inside))
