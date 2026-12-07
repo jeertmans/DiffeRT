@@ -955,6 +955,8 @@ class Mesh(eqx.Module):
     @eqx.filter_jit
     def _connectivity(
         self,
+        *,
+        warn_non_manifold: bool = True,
     ) -> tuple[Int[Array, "num_triangles 3"], Int[Array, "num_triangles 3"]]:
         """
         Compute the edge-to-triangle connectivity of the mesh.
@@ -962,99 +964,20 @@ class Mesh(eqx.Module):
         For each of the 3 edges of each triangle, computes the adjacent triangle index
         and the local edge index of that adjacent triangle.
 
+        Args:
+            warn_non_manifold: Whether to emit a warning when non-manifold edges
+                are detected.
+
         Returns:
             A tuple of (adj_t, adj_e):
             - adj_t: Adjacent triangle index (or -1 if none).
             - adj_e: Adjacent edge index (or -1 if none).
         """
-        triangles = self.triangles
-        assume_quads = self.assume_quads
-        num_triangles = triangles.shape[0]
-        if num_triangles == 0:
-            return jnp.empty((0, 3), dtype=int), jnp.empty((0, 3), dtype=int)
-
-        # For each triangle, the 3 edges are defined by pairs of vertices:
-        # Edge 0: vertex 0 -> vertex 2
-        # Edge 1: vertex 1 -> vertex 0
-        # Edge 2: vertex 2 -> vertex 1
-        edges_0 = triangles[:, [0, 2]]
-        edges_1 = triangles[:, [1, 0]]
-        edges_2 = triangles[:, [2, 1]]
-        all_edges = jnp.stack(
-            (edges_0, edges_1, edges_2), axis=1
-        )  # (num_triangles, 3, 2)
-
-        # Sort the vertices of each edge to make orientation-independent
-        sorted_edges = jnp.sort(all_edges, axis=-1)
-        flat_edges = sorted_edges.reshape(-1, 2)  # (N, 2)
-        n_half_edges = flat_edges.shape[0]
-
-        # Lexicographically sort all half-edges to bring adjacent ones together
-        keys = (flat_edges[:, 0], flat_edges[:, 1])
-        sorted_indices = jnp.lexsort(keys)
-        sorted_flat_edges = flat_edges[sorted_indices]
-
-        # Find adjacent half-edges that are identical (share the same two vertices)
-        matches_left = jnp.concatenate([
-            jnp.array([False]),
-            jnp.all(sorted_flat_edges[1:] == sorted_flat_edges[:-1], axis=-1),
-        ])
-
-        # Group identical half-edges
-        is_start = ~matches_left
-        group_ids = jnp.cumsum(is_start) - 1
-
-        # Count the number of half-edges in each group.
-        # A group size of 2 represents a manifold edge (shared by exactly two triangles).
-        # A group size greater than 2 represents a non-manifold edge.
-        # A group size of 1 is a boundary edge.
-        group_counts = jnp.bincount(group_ids, length=n_half_edges)
-        element_counts = group_counts[group_ids]
-
-        manifold_count = 2
-        is_manifold = element_counts == manifold_count
-
-        # For a manifold pair, match the two half-edges with each other
-        match_sorted_idx = jnp.where(
-            matches_left, jnp.arange(n_half_edges) - 1, jnp.arange(n_half_edges) + 1
+        return _mesh_connectivity(
+            self.triangles,
+            assume_quads=self.assume_quads,
+            warn_non_manifold=warn_non_manifold,
         )
-        match_orig_idx = sorted_indices[match_sorted_idx]
-
-        # Initialize adjacency index array with -1
-        adj_idx = jnp.full(n_half_edges, -1)
-        adj_idx = adj_idx.at[sorted_indices].set(
-            jnp.where(is_manifold, match_orig_idx, -1)
-        )
-
-        # Convert the matched flat half-edge index back to triangle and local edge indices
-        adj_t = jnp.where(adj_idx != -1, adj_idx // 3, -1)
-        adj_e = jnp.where(adj_idx != -1, adj_idx % 3, -1)
-
-        adj_t = adj_t.reshape(num_triangles, 3)
-        adj_e = adj_e.reshape(num_triangles, 3)
-
-        # Emit warning if any non-manifold edges are found
-        def warn_callback(has_non_manifold: Any) -> None:
-            if bool(has_non_manifold):
-                warnings.warn(
-                    "The mesh contains non-manifold edges (edges shared by more than two triangles). "
-                    "These edges will be excluded from diffraction calculations.",
-                    UserWarning,
-                    stacklevel=2,
-                )
-
-        jax.debug.callback(warn_callback, jnp.any(element_counts > manifold_count))
-
-        # If assume_quads is True, we filter out the diagonal edges within each quad
-        if assume_quads:
-            t_idx = jnp.arange(num_triangles)[:, None]
-            is_diagonal = jnp.where(
-                t_idx % 2 == 0, adj_t == t_idx + 1, adj_t == t_idx - 1
-            )
-            adj_t = jnp.where(is_diagonal, -1, adj_t)
-            adj_e = jnp.where(is_diagonal, -1, adj_e)
-
-        return adj_t, adj_e
 
     @property
     def diffraction_edges_mask(self) -> Bool[Array, "num_triangles 3"]:
@@ -1062,35 +985,11 @@ class Mesh(eqx.Module):
         if not self.assume_unique_vertices:
             return self.dedup_vertices().diffraction_edges_mask
 
-        num_triangles = self.num_triangles
-        if num_triangles == 0:
+        if self.num_triangles == 0:
             return jnp.empty((0, 3), dtype=bool)
 
-        adj_t, _ = self._connectivity()
-
-        # Basic mask: has an adjacent triangle
-        mask = adj_t != -1
-
-        # Apply self.mask if present
-        if self.mask is not None:
-            # Triangle i must be active
-            mask = mask & self.mask[:, None]
-            # Adjacent triangle must also be active
-            adj_t_safe = jnp.where(adj_t != -1, adj_t, num_triangles)
-            padded_mask = jnp.append(self.mask, False)
-            mask = mask & padded_mask[adj_t_safe]
-
-        # Non-coplanar check
-        normals = self.normals
-        adj_t_safe = jnp.where(adj_t != -1, adj_t, num_triangles)
-        padded_normals = jnp.vstack((normals, jnp.zeros((1, 3))))
-        normals_2 = padded_normals[adj_t_safe]
-        normals_1 = normals[:, None, :]
-
-        cos_phi = jnp.sum(normals_1 * normals_2, axis=-1)
-        is_coplanar = cos_phi > 1.0 - (10.0 * jnp.finfo(cos_phi.dtype).eps)
-
-        return mask & (~is_coplanar)
+        adj_t, _ = self._connectivity(warn_non_manifold=True)
+        return self._diffraction_mask_from_adj(adj_t, self.normals)
 
     def _diffraction_edges_info(
         self,
@@ -1108,15 +1007,29 @@ class Mesh(eqx.Module):
             - adj_triangles: Adjacent triangle indices.
             - wedge_params: Wedge parameters for each unique edge.
         """
-        t_idx, e_idx = jnp.where(self.diffraction_edges_mask)
+        if self.num_triangles == 0:
+            return (
+                jnp.empty((0, 2, 3), dtype=self.vertices.dtype),
+                jnp.empty((0, 2), dtype=int),
+                jnp.empty((0,), dtype=self.vertices.dtype),
+            )
+
+        adj_t, _ = self._connectivity(warn_non_manifold=False)
+        normals = self.normals
+        mask = (
+            self._diffraction_mask_from_adj(adj_t, normals)
+            if type(self).diffraction_edges_mask is Mesh.diffraction_edges_mask
+            else self.diffraction_edges_mask
+        )
+        t_idx, e_idx = jnp.where(mask)
         num_half_edges = t_idx.shape[0]
 
         # Handle the empty case
         if num_half_edges == 0:
             return (
-                jnp.empty((0, 2, 3)),
+                jnp.empty((0, 2, 3), dtype=self.vertices.dtype),
                 jnp.empty((0, 2), dtype=int),
-                jnp.empty((0,)),
+                jnp.empty((0,), dtype=self.vertices.dtype),
             )
 
         v_start = self.triangles[t_idx, e_idx]
@@ -1159,8 +1072,10 @@ class Mesh(eqx.Module):
             sorted_t_idx[second_mask]
         )
 
-        # Extract wedge parameters for each unique edge
-        wedge_params = self.wedge_angles[t_idx[unique_indices], e_idx[unique_indices]]
+        # Extract wedge parameters for each unique edge using the shared connectivity
+        n0, nn, _, _ = self._wedge_geometry_from_adj(adj_t, normals)
+        all_wedge_angles = self._wedge_angles_from_geometry(mask, n0, nn)
+        wedge_params = all_wedge_angles[t_idx[unique_indices], e_idx[unique_indices]]
 
         return unique_edges, adj_triangles, wedge_params
 
@@ -1200,40 +1115,14 @@ class Mesh(eqx.Module):
         if not self.assume_unique_vertices:
             return self.dedup_vertices().wedge_angles
 
-        num_triangles = self.num_triangles
-        if num_triangles == 0:
-            return jnp.empty((0, 3))
+        if self.num_triangles == 0:
+            return jnp.empty((0, 3), dtype=self.vertices.dtype)
 
-        normals = self.normals  # (num_triangles, 3)
-        adj_t, adj_e = self._connectivity()
-
-        adj_t_safe = jnp.where(adj_t != -1, adj_t, num_triangles)
-        padded_normals = jnp.vstack((normals, jnp.zeros((1, 3))))
-        normals_2 = padded_normals[adj_t_safe]
-        normals_1 = normals[:, None, :]
-
-        cos_phi = jnp.sum(normals_1 * normals_2, axis=-1)
-        cos_phi = jnp.clip(cos_phi, -1.0, 1.0)
-        phi = jnp.arccos(cos_phi)
-
-        vertices = self.triangle_vertices  # (num_triangles, 3, 3)
-        v_a = vertices
-
-        opp_vertex_map = jnp.array([1, 2, 0])
-        adj_e_safe = jnp.where(adj_e != -1, adj_e, 0)
-        opp_v_idx = opp_vertex_map[adj_e_safe]
-
-        padded_vertices = jnp.vstack((vertices, jnp.zeros((1, 3, 3))))
-        v_opp2 = padded_vertices[adj_t_safe, opp_v_idx]
-
-        u2 = v_opp2 - v_a
-        dot_u2 = jnp.sum(normals_1 * u2, axis=-1)
-        s = jnp.sign(dot_u2)
-
-        n = 1.0 - s * phi / jnp.pi
-
-        mask = self.diffraction_edges_mask
-        return jnp.where(mask, n, 1.0)
+        adj_t, _ = self._connectivity(warn_non_manifold=False)
+        normals = self.normals
+        mask = self._diffraction_mask_from_adj(adj_t, normals)
+        n0, nn, _, _ = self._wedge_geometry_from_adj(adj_t, normals)
+        return self._wedge_angles_from_geometry(mask, n0, nn)
 
     @property
     def wedge_parameters(self) -> Float[Array, " num_edges"]:
@@ -1278,32 +1167,13 @@ class Mesh(eqx.Module):
             ``arange(num_triangles)[:, None]`` broadcast against the
             local-edge axis).
         """
-        adj_t, _ = self._connectivity()
-        num_triangles = self.num_triangles
-        primn = jnp.where(adj_t == -1, jnp.arange(num_triangles)[:, None], adj_t)
-        prim0 = jnp.broadcast_to(jnp.arange(num_triangles)[:, None], primn.shape)
-
-        e0, e1 = self.triangle_edges[..., 0, :], self.triangle_edges[..., 1, :]
-
-        normals = self.normals
-        n0_raw = jnp.take(normals, prim0, axis=0)
-        nn_raw = jnp.take(normals, primn, axis=0)
-
-        triangle_vertices = self.triangle_vertices
-        f0 = jnp.mean(jnp.take(triangle_vertices, prim0, axis=0), axis=-2)
-        fn = jnp.mean(jnp.take(triangle_vertices, primn, axis=0), axis=-2)
-
-        flip_n0 = jnp.sum(n0_raw * (fn - e0), axis=-1) > 0.0
-        n0 = jnp.where(flip_n0[..., None], -n0_raw, n0_raw)
-        flip_nn = jnp.sum(nn_raw * (f0 - e0), axis=-1) > 0.0
-        nn = jnp.where(flip_nn[..., None], -nn_raw, nn_raw)
-
-        e_hat_raw, _ = normalize(e1 - e0)
-        t0 = jnp.cross(n0, e_hat_raw)
-        flip_e = jnp.sum(t0 * (f0 - e0), axis=-1) < 0.0
-        e_hat = jnp.where(flip_e[..., None], -e_hat_raw, e_hat_raw)
-
-        return n0, nn, e_hat, primn
+        mesh = self if self.assume_unique_vertices else self.dedup_vertices()
+        adj_t, _ = _mesh_connectivity(
+            mesh.triangles,
+            assume_quads=mesh.assume_quads,
+            warn_non_manifold=False,
+        )
+        return _mesh_wedge_geometry(mesh, adj_t, mesh.normals)
 
     @property
     def bounding_box(self) -> Float[Array, "2 3"]:
@@ -3293,3 +3163,247 @@ class Mesh(eqx.Module):
 
         batch_shape = vertex.shape[:-1]
         return out_visible.reshape(*batch_shape, num_triangles)
+
+    def _diffraction_mask_from_adj(
+        self,
+        adj_t: Int[Array, "num_triangles 3"],
+        normals: Float[Array, "num_triangles 3"],
+    ) -> Bool[Array, "num_triangles 3"]:
+        """Compute the diffraction edge mask from precomputed connectivity and normals.
+
+        Returns:
+            Boolean mask of valid diffraction half-edges.
+        """
+        return _mesh_diffraction_mask(self, adj_t, normals)
+
+    def _wedge_geometry_from_adj(
+        self,
+        adj_t: Int[Array, "num_triangles 3"],
+        normals: Float[Array, "num_triangles 3"],
+    ) -> tuple[
+        Float[Array, "num_triangles 3 3"],
+        Float[Array, "num_triangles 3 3"],
+        Float[Array, "num_triangles 3 3"],
+        Int[Array, "num_triangles 3"],
+    ]:
+        """Compute canonical centroid-oriented wedge geometry from precomputed connectivity.
+
+        Returns:
+            A tuple ``(n0, nn, e_hat, primn)`` of wedge normals, edge directions, and neighbor indices.
+        """
+        return _mesh_wedge_geometry(self, adj_t, normals)
+
+    @staticmethod
+    def _wedge_angles_from_geometry(
+        mask: Bool[Array, "num_triangles 3"],
+        n0: Float[Array, "num_triangles 3 3"],
+        nn: Float[Array, "num_triangles 3 3"],
+    ) -> Float[Array, "num_triangles 3"]:
+        """Compute NaN-grad-safe wedge parameters ``n`` from centroid-oriented normals.
+
+        Returns:
+            Exterior wedge parameter ``n`` for each half-edge.
+        """
+        return _mesh_wedge_angles(mask, n0, nn)
+
+
+@eqx.filter_jit
+def _mesh_connectivity(
+    triangles: Int[Array, "num_triangles 3"],
+    *,
+    assume_quads: bool = False,
+    warn_non_manifold: bool = True,
+) -> tuple[Int[Array, "num_triangles 3"], Int[Array, "num_triangles 3"]]:
+    """Compute edge-to-triangle connectivity for a triangle index buffer.
+
+    Returns:
+        A tuple ``(adj_t, adj_e)`` of adjacent triangle and local edge indices.
+    """
+    num_triangles = triangles.shape[0]
+    if num_triangles == 0:
+        return jnp.empty((0, 3), dtype=int), jnp.empty((0, 3), dtype=int)
+
+    edges_0 = triangles[:, [0, 2]]
+    edges_1 = triangles[:, [1, 0]]
+    edges_2 = triangles[:, [2, 1]]
+    all_edges = jnp.stack((edges_0, edges_1, edges_2), axis=1)
+
+    sorted_edges = jnp.sort(all_edges, axis=-1)
+    flat_edges = sorted_edges.reshape(-1, 2)
+    n_half_edges = flat_edges.shape[0]
+
+    keys = (flat_edges[:, 0], flat_edges[:, 1])
+    sorted_indices = jnp.lexsort(keys)
+    sorted_flat_edges = flat_edges[sorted_indices]
+
+    matches_left = jnp.concatenate([
+        jnp.array([False]),
+        jnp.all(sorted_flat_edges[1:] == sorted_flat_edges[:-1], axis=-1),
+    ])
+
+    is_start = ~matches_left
+    group_ids = jnp.cumsum(is_start) - 1
+
+    group_counts = jnp.bincount(group_ids, length=n_half_edges)
+    element_counts = group_counts[group_ids]
+
+    manifold_count = 2
+    is_manifold = element_counts == manifold_count
+
+    match_sorted_idx = jnp.where(
+        matches_left, jnp.arange(n_half_edges) - 1, jnp.arange(n_half_edges) + 1
+    )
+    match_orig_idx = sorted_indices[match_sorted_idx]
+
+    adj_idx = jnp.full(n_half_edges, -1)
+    adj_idx = adj_idx.at[sorted_indices].set(jnp.where(is_manifold, match_orig_idx, -1))
+
+    adj_t = jnp.where(adj_idx != -1, adj_idx // 3, -1).reshape(num_triangles, 3)
+    adj_e = jnp.where(adj_idx != -1, adj_idx % 3, -1).reshape(num_triangles, 3)
+
+    if warn_non_manifold:
+
+        def warn_callback(has_non_manifold: Any) -> None:
+            if bool(has_non_manifold):
+                warnings.warn(
+                    "The mesh contains non-manifold edges (edges shared by more than two triangles). "
+                    "These edges will be excluded from diffraction calculations.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+        jax.debug.callback(warn_callback, jnp.any(element_counts > manifold_count))
+
+    if assume_quads:
+        t_idx = jnp.arange(num_triangles)[:, None]
+        is_diagonal = jnp.where(t_idx % 2 == 0, adj_t == t_idx + 1, adj_t == t_idx - 1)
+        adj_t = jnp.where(is_diagonal, -1, adj_t)
+        adj_e = jnp.where(is_diagonal, -1, adj_e)
+
+    return adj_t, adj_e
+
+
+def _mesh_diffraction_mask(
+    mesh: Mesh,
+    adj_t: Int[Array, "num_triangles 3"],
+    normals: Float[Array, "num_triangles 3"],
+) -> Bool[Array, "num_triangles 3"]:
+    """Compute the diffraction edge mask for a mesh from connectivity and normals.
+
+    Returns:
+        Boolean mask of valid diffraction half-edges.
+    """
+    num_triangles = mesh.num_triangles
+    mask = adj_t != -1
+
+    effective_mask: Bool[Array, " num_triangles"] | None = mesh.mask
+    if effective_mask is not None and mesh.assume_quads:
+        effective_mask = jnp.repeat(effective_mask[0::2] & effective_mask[1::2], 2)
+
+    if effective_mask is not None:
+        mask = mask & effective_mask[:, None]
+        adj_t_safe = jnp.where(adj_t != -1, adj_t, num_triangles)
+        padded_mask = jnp.append(effective_mask, False)
+        mask = mask & padded_mask[adj_t_safe]
+
+    adj_t_safe = jnp.where(adj_t != -1, adj_t, num_triangles)
+    padded_normals = jnp.vstack((normals, jnp.zeros((1, 3), dtype=normals.dtype)))
+    normals_2 = padded_normals[adj_t_safe]
+    normals_1 = normals[:, None, :]
+
+    cos_phi = jnp.sum(normals_1 * normals_2, axis=-1)
+    is_coplanar = jnp.abs(cos_phi) > 1.0 - (10.0 * jnp.finfo(cos_phi.dtype).eps)
+
+    return mask & (~is_coplanar)
+
+
+def _mesh_wedge_geometry(
+    mesh: Mesh,
+    adj_t: Int[Array, "num_triangles 3"],
+    normals: Float[Array, "num_triangles 3"],
+) -> tuple[
+    Float[Array, "num_triangles 3 3"],
+    Float[Array, "num_triangles 3 3"],
+    Float[Array, "num_triangles 3 3"],
+    Int[Array, "num_triangles 3"],
+]:
+    """Compute canonical centroid-oriented wedge geometry from connectivity and normals.
+
+    Returns:
+        A tuple ``(n0, nn, e_hat, primn)`` of wedge normals, edge directions, and neighbor indices.
+    """
+    num_triangles = mesh.num_triangles
+    primn = jnp.where(adj_t == -1, jnp.arange(num_triangles)[:, None], adj_t)
+    prim0 = jnp.broadcast_to(jnp.arange(num_triangles)[:, None], primn.shape)
+
+    e0, e1 = mesh.triangle_edges[..., 0, :], mesh.triangle_edges[..., 1, :]
+
+    n0_raw = jnp.take(normals, prim0, axis=0)
+    nn_raw = jnp.take(normals, primn, axis=0)
+
+    triangle_vertices = mesh.triangle_vertices
+    f0 = jnp.mean(jnp.take(triangle_vertices, prim0, axis=0), axis=-2)
+    fn = jnp.mean(jnp.take(triangle_vertices, primn, axis=0), axis=-2)
+
+    flip_n0 = jnp.sum(n0_raw * (fn - e0), axis=-1) > 0.0
+    n0 = jnp.where(flip_n0[..., None], -n0_raw, n0_raw)
+    flip_nn = jnp.sum(nn_raw * (f0 - e0), axis=-1) > 0.0
+    nn = jnp.where(flip_nn[..., None], -nn_raw, nn_raw)
+
+    e_hat_raw, _ = normalize(e1 - e0)
+    t0 = jnp.cross(n0, e_hat_raw)
+    flip_e = jnp.sum(t0 * (f0 - e0), axis=-1) < 0.0
+    e_hat = jnp.where(flip_e[..., None], -e_hat_raw, e_hat_raw)
+
+    return n0, nn, e_hat, primn
+
+
+def _mesh_wedge_angles(
+    mask: Bool[Array, "num_triangles 3"],
+    n0: Float[Array, "num_triangles 3 3"],
+    nn: Float[Array, "num_triangles 3 3"],
+) -> Float[Array, "num_triangles 3"]:
+    """Compute NaN-grad-safe wedge parameters ``n`` from centroid-oriented normals.
+
+    Returns:
+        Exterior wedge parameter ``n`` for each half-edge.
+    """
+    cross_norm_sq = jnp.sum(jnp.cross(n0, nn) ** 2, axis=-1)
+    safe_cross = jnp.sqrt(
+        jnp.where(
+            mask,
+            jnp.maximum(cross_norm_sq, jnp.finfo(n0.dtype).tiny),
+            1.0,
+        )
+    )
+    safe_dot = jnp.where(mask, jnp.sum(n0 * nn, axis=-1), 1.0)
+    phi = jnp.arctan2(safe_cross, safe_dot)
+    n = 1.0 + phi / jnp.pi
+    return jnp.where(mask, n, 1.0)
+
+
+def _mesh_wedge_geometry_and_angles(
+    mesh: Mesh,
+) -> tuple[
+    Float[Array, "num_triangles 3 3"],
+    Float[Array, "num_triangles 3 3"],
+    Float[Array, "num_triangles 3 3"],
+    Int[Array, "num_triangles 3"],
+    Float[Array, "num_triangles 3"],
+]:
+    """Compute wedge static geometry and exterior angles in a single connectivity pass.
+
+    Returns:
+        A tuple ``(n0, nn, e_hat, primn, wedge_angles)``.
+    """
+    dedup_mesh = mesh if mesh.assume_unique_vertices else mesh.dedup_vertices()
+    adj_t, _ = _mesh_connectivity(
+        dedup_mesh.triangles,
+        assume_quads=dedup_mesh.assume_quads,
+        warn_non_manifold=False,
+    )
+    normals = dedup_mesh.normals
+    mask = _mesh_diffraction_mask(dedup_mesh, adj_t, normals)
+    n0, nn, e_hat, primn = _mesh_wedge_geometry(dedup_mesh, adj_t, normals)
+    wedge_angles = _mesh_wedge_angles(mask, n0, nn)
+    return n0, nn, e_hat, primn, wedge_angles

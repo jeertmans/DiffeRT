@@ -2103,3 +2103,23 @@ class TestMeshDiffraction:
             num_rays=100,
         )
         chex.assert_trees_all_equal(got, expected)
+
+    def test_wedge_angles_opposite_winding_and_finite_grad(self) -> None:
+        vertices = jnp.array([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ])
+        # Opposite winding along shared edge (0, 1)
+        triangles = jnp.array([[0, 1, 2], [0, 1, 3]])
+        mesh = Mesh(vertices=vertices, triangles=triangles, assume_quads=False)
+        assert jnp.all(jnp.isfinite(mesh.wedge_angles))
+
+        # Flat coplanar angle (~pi) must have finite gradients wrt vertices
+        def loss(verts: Float[Array, "4 3"]) -> Float[Array, ""]:
+            m = eqx.tree_at(lambda x: x.vertices, mesh, verts)
+            return jnp.sum(m.wedge_angles)
+
+        grad = jax.grad(loss)(vertices)
+        assert jnp.all(jnp.isfinite(grad))

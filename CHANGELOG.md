@@ -24,6 +24,11 @@ with one *slight* but **important** difference:
 (changelog-unreleased)=
 ## [Unreleased](https://github.com/jeertmans/DiffeRT/compare/v0.12.1...HEAD)
 
+(changelog-unreleased-fixed)=
+### Fixed
+
+- Fixed vertex deduplication, opposite-winding orientation, flat-angle autodiff `NaN`s, and redundant connectivity host syncs in {attr}`Mesh.wedge_angles<differt.geometry.Mesh.wedge_angles>` and wedge diffraction geometry (by <gh-user:jeertmans>, in <gh-pr:598>).
+
 (changelog-v0.12.1)=
 ## [0.12.1](https://github.com/jeertmans/DiffeRT/compare/v0.12.0...v0.12.1)
 
