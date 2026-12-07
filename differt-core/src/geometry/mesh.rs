@@ -3,14 +3,28 @@ use std::{
     fs::File,
     io::BufReader,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use indexmap::IndexMap;
 use nalgebra::{Matrix4, Vector4};
-use numpy::{PyArray1, PyArray2, ndarray::arr2};
+use numpy::{PyArray1, PyArray2, ToPyArray, ndarray::ArrayView2};
 use obj::raw::object::{RawObj, parse_obj};
 use ply_rs::{parser, ply};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyType};
+
+#[inline]
+fn slice_to_pyarray2<'py, T: numpy::Element, const N: usize>(
+    py: Python<'py>,
+    data: &[[T; N]],
+) -> Bound<'py, PyArray2<T>> {
+    // SAFETY: `[T; N]` has the exact same layout and alignment as `N` contiguous `T` values,
+    // so `&[[T; N]]` of length `L` is safely reinterpretable as `&[T]` of length `L * N`.
+    let flat: &[T] = unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * N) };
+    ArrayView2::from_shape((data.len(), N), flat)
+        .unwrap()
+        .to_pyarray(py)
+}
 
 /// A lower-level mesh made of triangles.
 ///
@@ -19,14 +33,12 @@ use pyo3::{exceptions::PyValueError, prelude::*, types::PyType};
 #[derive(Clone, Debug, Default)]
 #[pyclass(subclass)]
 pub(crate) struct Mesh {
-    vertices: Vec<[f32; 3]>,
-    triangles: Vec<[usize; 3]>,
-    face_colors: Option<Vec<[f32; 3]>>,
-    face_materials: Option<Vec<isize>>,
-    #[pyo3(get)]
-    /// list[str]: List of material names.
-    material_names: Vec<String>,
-    object_bounds: Option<Vec<[usize; 2]>>,
+    vertices: Arc<Vec<[f32; 3]>>,
+    triangles: Arc<Vec<[usize; 3]>>,
+    face_colors: Option<Arc<Vec<[f32; 3]>>>,
+    face_materials: Option<Arc<Vec<isize>>>,
+    material_names: Arc<Vec<String>>,
+    object_bounds: Option<Arc<Vec<[usize; 2]>>>,
 }
 
 struct PlyVertex {
@@ -161,13 +173,13 @@ impl ply::PropertyAccess for PlyFace {
 impl Mesh {
     pub fn get_material_index(&mut self, material_name: Option<String>) -> isize {
         if let Some(material_name) = material_name {
-            return self
-                .material_names
+            let material_names = Arc::make_mut(&mut self.material_names);
+            return material_names
                 .iter()
                 .position(|name| name == &material_name)
                 .unwrap_or_else(|| {
-                    let index = self.material_names.len();
-                    self.material_names.push(material_name);
+                    let index = material_names.len();
+                    material_names.push(material_name);
                     index
                 }) as isize;
         }
@@ -175,12 +187,13 @@ impl Mesh {
     }
 
     pub(crate) fn clear_materials(&mut self) {
-        self.material_names.clear();
+        Arc::make_mut(&mut self.material_names).clear();
         self.face_materials = None;
     }
 
     pub(crate) fn transform(&mut self, matrix: &Matrix4<f32>) {
-        for v in self.vertices.iter_mut() {
+        let vertices = Arc::make_mut(&mut self.vertices);
+        for v in vertices.iter_mut() {
             let p = matrix * Vector4::new(v[0], v[1], v[2], 1.0);
             if p.w != 0.0 && p.w != 1.0 {
                 *v = [p.x / p.w, p.y / p.w, p.z / p.w];
@@ -192,29 +205,25 @@ impl Mesh {
 
     pub(crate) fn set_face_color(&mut self, color: Option<&[f32; 3]>) {
         let num_triangles = self.triangles.len();
-        let face_colors = self
-            .face_colors
-            .get_or_insert_with(|| Vec::with_capacity(num_triangles));
+        let face_colors = Arc::make_mut(
+            self.face_colors
+                .get_or_insert_with(|| Arc::new(Vec::with_capacity(num_triangles))),
+        );
         face_colors.clear();
 
-        let color = color.unwrap_or(&[-1.0, -1.0, -1.0]);
-
-        for _ in 0..num_triangles {
-            face_colors.push(*color);
-        }
+        let color = color.unwrap_or(&[0.0, 0.0, 0.0]);
+        face_colors.resize(num_triangles, *color);
     }
 
     pub(crate) fn set_face_material(&mut self, material_name: Option<String>) {
         let material_index = self.get_material_index(material_name);
         let num_triangles = self.triangles.len();
-        let face_materials = self
-            .face_materials
-            .get_or_insert_with(|| Vec::with_capacity(num_triangles));
+        let face_materials = Arc::make_mut(
+            self.face_materials
+                .get_or_insert_with(|| Arc::new(Vec::with_capacity(num_triangles))),
+        );
         face_materials.clear();
-
-        for _ in 0..num_triangles {
-            face_materials.push(material_index);
-        }
+        face_materials.resize(num_triangles, material_index);
     }
 }
 
@@ -223,32 +232,28 @@ impl Mesh {
     /// :class:`Float[np.ndarray, 'num_vertices 3']<jaxtyping.Float>`: The array of triangle vertices.
     #[getter]
     fn vertices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f32>> {
-        let array = arr2(&self.vertices);
-        PyArray2::from_owned_array(py, array)
+        slice_to_pyarray2(py, self.vertices.as_slice())
     }
 
     /// :class:`Int[np.ndarray, 'num_triangles 3']<jaxtyping.Int>`: The array of triangle indices.
     #[getter]
     fn triangles<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<usize>> {
-        let array = arr2(&self.triangles);
-        PyArray2::from_owned_array(py, array)
+        slice_to_pyarray2(py, self.triangles.as_slice())
     }
 
-    /// :class:`Float[np.ndarray, 'num_vertices 3']<jaxtyping.Float>` | :data:`None`: The array of face colors.
+    /// :class:`Float[np.ndarray, 'num_triangles 3']<jaxtyping.Float>` | :data:`None`: The array of face colors.
     ///
     /// The array contains the face colors, as RGB triplets,
     /// with a black color used as defaults (if some faces have a color).
     /// This attribute is :data:`None` if all face colors are unset.
     #[getter]
     fn face_colors<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<f32>>> {
-        if let Some(face_colors) = &self.face_colors {
-            let array = arr2(face_colors);
-            return Some(PyArray2::from_owned_array(py, array));
-        }
-        None
+        self.face_colors
+            .as_ref()
+            .map(|face_colors| slice_to_pyarray2(py, face_colors.as_slice()))
     }
 
-    /// :class:`Int[np.ndarray, 'num_vertices']<jaxtyping.Int>` | :data:`None`: The array of face materials.
+    /// :class:`Int[np.ndarray, 'num_triangles']<jaxtyping.Int>` | :data:`None`: The array of face materials.
     ///
     /// The array contains the material indices,
     /// with a special placeholder value of ``-1``.
@@ -256,10 +261,15 @@ impl Mesh {
     /// This attribute is :data:`None` if all face materials are unset.
     #[getter]
     fn face_materials<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<isize>>> {
-        if let Some(face_materials) = &self.face_materials {
-            return Some(PyArray1::from_slice(py, face_materials.as_slice()));
-        }
-        None
+        self.face_materials
+            .as_ref()
+            .map(|face_materials| PyArray1::from_slice(py, face_materials.as_slice()))
+    }
+
+    /// list[str]: List of material names.
+    #[getter]
+    fn material_names(&self) -> Vec<String> {
+        self.material_names.as_ref().clone()
     }
 
     /// :class:`Int[np.ndarray, 'num_objects 2']<jaxtyping.Int>` | :data:`None`: The array of object indices.
@@ -269,11 +279,9 @@ impl Mesh {
     /// indices for each sub mesh.
     #[getter]
     fn object_bounds<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<usize>>> {
-        if let Some(object_bounds) = &self.object_bounds {
-            let array = arr2(object_bounds);
-            return Some(PyArray2::from_owned_array(py, array));
-        }
-        None
+        self.object_bounds
+            .as_ref()
+            .map(|object_bounds| slice_to_pyarray2(py, object_bounds.as_slice()))
     }
 
     /// Move all the elements of ``other`` into ``self`` and update :attr:`object_bounds`.
@@ -295,7 +303,7 @@ impl Mesh {
         }
 
         if let (Some(x), Some(y)) = (self.face_colors.as_mut(), other.face_colors.as_mut()) {
-            x.append(y);
+            Arc::make_mut(x).append(Arc::make_mut(y));
         }
 
         match (&self.face_materials, &other.face_materials) {
@@ -315,24 +323,22 @@ impl Mesh {
             },
             (Some(_), Some(_)) => {
                 // We need to possibly renumber material indices.
-                let mut remap: Vec<isize> = vec![0; other.material_names.len()];
+                let self_names = Arc::make_mut(&mut self.material_names);
+                let other_names = Arc::make_mut(&mut other.material_names);
+                let mut remap: Vec<isize> = vec![0; other_names.len()];
 
-                for (i, material_name) in other.material_names.drain(..).enumerate() {
-                    remap[i] = match self
-                        .material_names
-                        .iter()
-                        .position(|name| name == &material_name)
-                    {
+                for (i, material_name) in other_names.drain(..).enumerate() {
+                    remap[i] = match self_names.iter().position(|name| name == &material_name) {
                         Some(material_index) => material_index,
                         None => {
-                            let material_index = self.material_names.len();
-                            self.material_names.push(material_name);
+                            let material_index = self_names.len();
+                            self_names.push(material_name);
                             material_index
                         },
                     } as isize;
                 }
 
-                for material_index in other.face_materials.as_mut().unwrap() {
+                for material_index in Arc::make_mut(other.face_materials.as_mut().unwrap()) {
                     if *material_index >= 0 {
                         *material_index = remap[*material_index as usize];
                     }
@@ -341,29 +347,29 @@ impl Mesh {
         }
 
         if let (Some(x), Some(y)) = (self.face_materials.as_mut(), other.face_materials.as_mut()) {
-            x.append(y);
+            Arc::make_mut(x).append(Arc::make_mut(y));
         }
 
         let index_offset = self.vertices.len();
         let bound_offset = self.triangles.len();
-        self.vertices.append(&mut other.vertices);
+        Arc::make_mut(&mut self.vertices).append(Arc::make_mut(&mut other.vertices));
 
-        self.triangles.reserve(other.triangles.len());
+        let self_triangles = Arc::make_mut(&mut self.triangles);
+        self_triangles.reserve(other.triangles.len());
 
-        for [v0, v1, v2] in &other.triangles {
-            self.triangles
-                .push([v0 + index_offset, v1 + index_offset, v2 + index_offset]);
+        for [v0, v1, v2] in other.triangles.iter() {
+            self_triangles.push([v0 + index_offset, v1 + index_offset, v2 + index_offset]);
         }
 
-        let new_num_triangles = self.triangles.len();
+        let new_num_triangles = self_triangles.len();
 
-        let self_bounds = self.object_bounds.get_or_insert_with(|| {
+        let self_bounds = Arc::make_mut(self.object_bounds.get_or_insert_with(|| {
             if bound_offset > 0 {
-                vec![[0, bound_offset]]
+                Arc::new(vec![[0, bound_offset]])
             } else {
-                vec![]
+                Arc::new(vec![])
             }
-        });
+        }));
 
         if let Some(other_bounds) = other.object_bounds.as_ref() {
             self_bounds.reserve(other_bounds.len());
@@ -393,8 +399,8 @@ impl Mesh {
     ///     Mesh: The corresponding mesh containing only triangles.
     #[classmethod]
     #[pyo3(name = "load_obj")]
-    pub(crate) fn py_load_obj(_: &Bound<'_, PyType>, file: PathBuf) -> PyResult<Self> {
-        Self::load_obj(&file)
+    pub(crate) fn py_load_obj(cls: &Bound<'_, PyType>, file: PathBuf) -> PyResult<Self> {
+        cls.py().allow_threads(|| Self::load_obj(&file))
     }
 
     /// Load a triangle mesh from a Stanford PLY .ply file.
@@ -412,8 +418,8 @@ impl Mesh {
     ///     Mesh: The corresponding mesh containing only triangles.
     #[classmethod]
     #[pyo3(name = "load_ply")]
-    pub(crate) fn py_load_ply(_: &Bound<'_, PyType>, file: PathBuf) -> PyResult<Self> {
-        Self::load_ply(&file)
+    pub(crate) fn py_load_ply(cls: &Bound<'_, PyType>, file: PathBuf) -> PyResult<Self> {
+        cls.py().allow_threads(|| Self::load_ply(&file))
     }
 }
 
@@ -527,8 +533,8 @@ impl Mesh {
         }
 
         Ok(Self {
-            vertices,
-            triangles,
+            vertices: Arc::new(vertices),
+            triangles: Arc::new(triangles),
             ..Default::default()
         })
     }
@@ -666,18 +672,18 @@ impl From<RawObj> for Mesh {
             }
 
             return Self {
-                vertices,
-                triangles,
-                face_colors,
-                face_materials: Some(face_materials),
-                material_names,
+                vertices: Arc::new(vertices),
+                triangles: Arc::new(triangles),
+                face_colors: face_colors.map(Arc::new),
+                face_materials: Some(Arc::new(face_materials)),
+                material_names: Arc::new(material_names),
                 ..Default::default()
             };
         }
 
         Self {
-            vertices,
-            triangles,
+            vertices: Arc::new(vertices),
+            triangles: Arc::new(triangles),
             ..Default::default()
         }
     }
@@ -700,30 +706,32 @@ mod tests {
         // call was ever made on it), while 'other' already has its single
         // triangle assigned to material "foo".
         let mut self_mesh = Mesh {
-            vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-            triangles: vec![[0, 1, 2]],
+            vertices: Arc::new(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            triangles: Arc::new(vec![[0, 1, 2]]),
             ..Default::default()
         };
         assert!(self_mesh.face_materials.is_none());
         assert!(self_mesh.material_names.is_empty());
 
         let mut other_mesh = Mesh {
-            vertices: vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]],
-            triangles: vec![[0, 1, 2]],
+            vertices: Arc::new(vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]]),
+            triangles: Arc::new(vec![[0, 1, 2]]),
             ..Default::default()
         };
         other_mesh.set_face_material(Some("foo".to_string()));
 
         let other_material_names = other_mesh.material_names.clone();
-        assert_eq!(other_material_names, vec!["foo".to_string()]);
+        assert_eq!(other_material_names.as_ref(), &vec!["foo".to_string()]);
 
         self_mesh.append(&mut other_mesh);
 
         // 'self' adopted 'other's material names outright (moved via
         // `std::mem::take`), since it previously had none of its own.
         assert_eq!(self_mesh.material_names, other_material_names);
-        // 'other's material names were moved out, leaving it empty.
+        // 'other' was reset to default empty state.
         assert!(other_mesh.material_names.is_empty());
+        assert!(other_mesh.face_materials.is_none());
+        assert!(other_mesh.face_colors.is_none());
 
         // 'self' now has face materials for both its own triangle
         // (backfilled with the -1 placeholder) and 'other's triangle
@@ -731,7 +739,7 @@ mod tests {
         let face_materials = self_mesh
             .face_materials
             .expect("face materials should be set after append");
-        assert_eq!(face_materials, vec![-1, 0]);
+        assert_eq!(face_materials.as_ref(), &vec![-1, 0]);
         assert_eq!(self_mesh.triangles.len(), 2);
     }
 }

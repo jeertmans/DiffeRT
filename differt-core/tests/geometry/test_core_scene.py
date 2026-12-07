@@ -95,6 +95,50 @@ class TestScene:
             "itu_concrete",
         ]
 
+    def test_to_world_transform_and_extra_itu_elements(self, tmp_path: Path) -> None:
+        (tmp_path / "mesh.obj").write_text(_TRIANGLE_OBJ)
+        scene_file = tmp_path / "scene.xml"
+        scene_file.write_text(
+            """<scene version="2.1.0">
+              <bsdf type="itu-radio-material" id="mat-1">
+                <string name="type" value="concrete"/>
+                <float name="thickness" value="0.2"/>
+                <float name="scattering_coefficient" value="0.1"/>
+                <string name="scattering_pattern" value="lambertian"/>
+              </bsdf>
+              <bsdf type="diffuse" id="mat-2">
+                <rgb value="0.2, 0.4, 0.6"/>
+              </bsdf>
+              <shape type="obj" id="s1">
+                <string name="filename" value="mesh.obj"/>
+                <transform name="to_world">
+                  <scale value="2"/>
+                  <translate x="10" y="20" z="30"/>
+                </transform>
+                <ref id="mat-1"/>
+              </shape>
+              <shape type="rectangle" id="unsupported-rect"/>
+            </scene>"""
+        )
+        scene = Scene.load_xml(scene_file)
+        expected_verts = np.array(
+            [[10.0, 20.0, 30.0], [12.0, 20.0, 30.0], [10.0, 22.0, 30.0]],
+            dtype=np.float32,
+        )
+        np.testing.assert_allclose(scene.mesh.vertices, expected_verts)
+        assert isinstance(scene.sionna_scene.materials["mat-1"].color, tuple)
+        assert isinstance(scene.sionna_scene.materials["mat-2"].color, tuple)
+        np.testing.assert_allclose(
+            scene.sionna_scene.materials["mat-2"].color, (0.2, 0.4, 0.6)
+        )
+
+    def test_empty_xml_scene(self, tmp_path: Path) -> None:
+        scene_file = tmp_path / "empty.xml"
+        scene_file.write_text('<scene version="2.1.0"></scene>')
+        sionna = SionnaScene.load_xml(scene_file)
+        assert sionna.materials == {}
+        assert sionna.shapes == {}
+
     def test_obj_quad_material_mapping_and_deterministic_materials(
         self, tmp_path: Path
     ) -> None:
@@ -108,6 +152,8 @@ class TestScene:
             "usemtl z_mat\nf 1 2 3\n"
         )
         mesh = Mesh.load_obj(tmp_path / "quad.obj")
+        # Non-triangle quad is skipped without panicking or shifting z_mat onto
+        # the following triangle, and homogeneous w=2 vertices are divided by w.
         assert mesh.triangles.shape == (1, 3)
         np.testing.assert_allclose(mesh.vertices[1], [1.0, 0.0, 0.0])
         assert mesh.material_names == ["a_mat", "z_mat"]
@@ -143,46 +189,3 @@ class TestScene:
         )
         with pytest.raises(ValueError, match="negative vertex index"):
             _ = Mesh.load_ply(bad_ply)
-
-    def test_to_world_transform_and_extra_itu_elements(self, tmp_path: Path) -> None:
-        (tmp_path / "mesh.obj").write_text(_TRIANGLE_OBJ)
-        scene_file = tmp_path / "scene.xml"
-        scene_file.write_text(
-            """<scene version="2.1.0">
-              <bsdf type="itu-radio-material" id="mat-1">
-                <string name="type" value="concrete"/>
-                <float name="thickness" value="0.2"/>
-                <float name="scattering_coefficient" value="0.1"/>
-                <string name="scattering_pattern" value="lambertian"/>
-              </bsdf>
-              <bsdf type="diffuse" id="mat-2">
-                <rgb value="0.2, 0.4, 0.6"/>
-              </bsdf>
-              <shape type="obj" id="s1">
-                <string name="filename" value="mesh.obj"/>
-                <transform name="to_world">
-                  <scale value="2"/>
-                  <translate x="10" y="20" z="30"/>
-                </transform>
-                <ref id="mat-1"/>
-              </shape>
-              <shape type="rectangle" id="unsupported-rect"/>
-            </scene>"""
-        )
-        scene = Scene.load_xml(scene_file)
-        expected_verts = np.array(
-            [[10.0, 20.0, 30.0], [12.0, 20.0, 30.0], [10.0, 22.0, 30.0]],
-            dtype=np.float32,
-        )
-        np.testing.assert_allclose(scene.mesh.vertices, expected_verts)
-        sionna = SionnaScene.load_xml(scene_file)
-        assert isinstance(sionna.materials["mat-1"].color, tuple)
-        assert isinstance(sionna.materials["mat-2"].color, tuple)
-        np.testing.assert_allclose(sionna.materials["mat-2"].color, (0.2, 0.4, 0.6))
-
-    def test_empty_xml_scene(self, tmp_path: Path) -> None:
-        scene_file = tmp_path / "empty.xml"
-        scene_file.write_text('<scene version="2.1.0"></scene>')
-        sionna = SionnaScene.load_xml(scene_file)
-        assert sionna.materials == {}
-        assert sionna.shapes == {}
