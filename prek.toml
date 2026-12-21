@@ -16,7 +16,7 @@ hooks = [
   ], exclude = '.*\.lock$', priority = 200 },
 ]
 repo = "https://github.com/macisamuele/language-formatters-pre-commit-hooks"
-rev = "v2.16.0"
+rev = "v2.17.0"
 
 [[repos]]
 hooks = [
@@ -39,21 +39,21 @@ hooks = [
   ], priority = 200 },
 ]
 repo = "https://github.com/astral-sh/ruff-pre-commit"
-rev = "v0.17.6"
+rev = "v0.17.8"
 
 [[repos]]
 hooks = [
   { id = "ty", priority = 301 },
 ]
 repo = "https://github.com/astral-sh/ty-pre-commit"
-rev = "v0.0.114"
+rev = "v1.5.0"
 
 [[repos]]
 hooks = [
   { id = "uv-lock", priority = 100 },
 ]
 repo = "https://github.com/astral-sh/uv-pre-commit"
-rev = "0.13.10"
+rev = "0.14.0"
 
 [[repos]]
 hooks = [
@@ -97,4 +97,4 @@ hooks = [
   { id = "rumdl", priority = 300 },
 ]
 repo = "https://github.com/rvben/rumdl-pre-commit"
-rev = "v0.3.10"
+rev = "v0.4.3"
